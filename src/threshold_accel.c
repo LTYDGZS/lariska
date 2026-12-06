@@ -50,7 +50,7 @@ struct ta_rt {
     int32_t curve;   /* 0=S曲线 1=三次缓入 2=三次缓出 */
     int32_t scroll;  /* 滚轮倍率（百分比，100 = 原速） */
     int32_t speed;   /* 全局基础倍率（百分比，100 = 1:1） */
-    int32_t decay;   /* 加速衰减：负数，-1..-8，越负衰减越快 */
+    int32_t decay;   /* 加速衰减：-1..-100，每帧掉落百分比，越负衰减越快 */
 };
 
 static struct ta_rt g_rt = {
@@ -94,7 +94,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         }
         /* 简单合法性检查 */
         if (g_rt.t2 <= g_rt.t1 || g_rt.k1 < 50 || g_rt.speed < 10 || g_rt.decay > -1 ||
-            g_rt.decay < -9 || g_rt.curve < 0 || g_rt.curve > 2) {
+            g_rt.decay < -100 || g_rt.curve < 0 || g_rt.curve > 2) {
             /* 数据异常，保留当前默认值 */
             g_rt = g_defaults;
         }
@@ -213,7 +213,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
         int32_t inst = (d->accum * 1000000) / (int32_t)dt_us;
 
-        /* 上升快、下降速度可调 —— decay 越负，加速越"短促" */
+        /* 上升用 smooth 控制；下降用 decay 控制（百分比，越负掉得越快） */
         int32_t rise = g_rt.smooth;
         if (rise < 0) {
             rise = 0;
@@ -221,11 +221,11 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             rise = 8;
         }
 
-        int32_t fall = 9 + g_rt.decay;
-        if (fall < 1) {
-            fall = 1;
-        } else if (fall > 8) {
-            fall = 8;
+        int32_t drop = -g_rt.decay; /* 1..100，每帧掉落百分比 */
+        if (drop < 1) {
+            drop = 1;
+        } else if (drop > 100) {
+            drop = 100;
         }
 
         if (d->speed == 0) {
@@ -233,7 +233,10 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         } else if (inst >= d->speed) {
             d->speed += (inst - d->speed) >> rise;
         } else {
-            d->speed += (inst - d->speed) >> fall;
+            d->speed -= (d->speed * drop) / 100;
+            if (d->speed < inst) {
+                d->speed = inst;
+            }
         }
 
         d->last_cyc = now;
@@ -358,6 +361,11 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "speed")) {
         g_rt.speed = v;
     } else if (!strcmp(name, "decay")) {
+        if (v > -1) {
+            v = -1;
+        } else if (v < -100) {
+            v = -100;
+        }
         g_rt.decay = v;
     } else {
         return false;
