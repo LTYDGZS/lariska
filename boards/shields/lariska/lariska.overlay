@@ -159,11 +159,11 @@ encoder: &qdec0 {
 // };
 
 
-    zephyr_udc0: &usbd {
-        status = "okay";
+zephyr_udc0: &usbd {
+	status = "okay";
 
-        cdc_acm_uart0: cdc_acm_uart0 {
-            compatible = "zephyr,cdc-acm-uart";
-        };
-    };
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};
 };
