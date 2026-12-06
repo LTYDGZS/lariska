@@ -93,9 +93,10 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
             return -EIO;
         }
         /* 简单合法性检查 */
-        if (g_rt.t2 <= g_rt.t1 || g_rt.k1 < 50 || g_rt.speed < 10 || g_rt.decay > -1 ||
-            g_rt.decay < -100 || g_rt.curve < 0 || g_rt.curve > 2) {
-            /* 数据异常，保留当前默认值 */
+        /* 合法性检查：只拦明显损坏的数据 */
+        if (g_rt.t2 <= 0 || g_rt.k1 < 1 || g_rt.k2 < 1 || g_rt.speed < 1 ||
+            g_rt.decay > -1 || g_rt.decay < -100 || g_rt.curve < 0 || g_rt.curve > 2 ||
+            g_rt.smooth < 0 || g_rt.smooth > 8) {
             g_rt = g_defaults;
         }
         return 0;
@@ -153,7 +154,11 @@ static int32_t ta_interp(int32_t v, int32_t a, int32_t b, int32_t range_q8) {
 
 static int32_t ta_gain_for_speed(int32_t v) {
     int32_t k1_q8 = to_q8(g_rt.k1);
-    int32_t max_q8 = (g_rt.k1 * g_rt.k2 * TA_ONE_Q8) / 10000;
+    int64_t max_q8_64 = ((int64_t)g_rt.k1 * g_rt.k2 * TA_ONE_Q8) / 10000;
+    if (max_q8_64 > 65536) {
+        max_q8_64 = 65536; /* 上限 256 倍，防止溢出 */
+    }
+    int32_t max_q8 = (int32_t)max_q8_64;
     int32_t t1 = g_rt.t1;
     int32_t t2 = g_rt.t2;
     int32_t mid = (t1 + t2) / 2;
@@ -337,36 +342,31 @@ static void ta_print_cfg(const struct device *uart) {
 
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "t1")) {
-        g_rt.t1 = v;
+        g_rt.t1 = CLAMP(v, 0, 5000000);
     } else if (!strcmp(name, "t2")) {
-        g_rt.t2 = v;
+        g_rt.t2 = CLAMP(v, 0, 5000000);
     } else if (!strcmp(name, "k1")) {
-        g_rt.k1 = v;
+        g_rt.k1 = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "k2")) {
-        g_rt.k2 = v;
+        g_rt.k2 = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "gmin")) {
-        g_rt.gmin = v;
+        g_rt.gmin = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "gmax")) {
-        g_rt.gmax = v;
+        g_rt.gmax = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "vmin")) {
-        g_rt.vmin = v;
+        g_rt.vmin = CLAMP(v, 0, 5000000);
     } else if (!strcmp(name, "vmax")) {
-        g_rt.vmax = v;
+        g_rt.vmax = CLAMP(v, 0, 5000000);
     } else if (!strcmp(name, "smooth")) {
-        g_rt.smooth = v;
+        g_rt.smooth = CLAMP(v, 0, 8);
     } else if (!strcmp(name, "curve")) {
-        g_rt.curve = v;
+        g_rt.curve = CLAMP(v, 0, 2);
     } else if (!strcmp(name, "scroll")) {
-        g_rt.scroll = v;
+        g_rt.scroll = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "speed")) {
-        g_rt.speed = v;
+        g_rt.speed = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "decay")) {
-        if (v > -1) {
-            v = -1;
-        } else if (v < -100) {
-            v = -100;
-        }
-        g_rt.decay = v;
+        g_rt.decay = CLAMP(v, -100, -1);
     } else {
         return false;
     }
