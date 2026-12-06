@@ -47,11 +47,13 @@ struct ta_rt {
     int32_t vmax;
     int32_t smooth;
     int32_t curve;   /* 0=S曲线 1=三次缓入 2=三次缓出 */
+    int32_t scroll;  /* 滚轮倍率（百分比，100 = 原速） */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
+    .scroll = 100,
 };
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
@@ -62,6 +64,7 @@ struct ta_data {
     int32_t accum;
     int32_t rem_x;
     int32_t rem_y;
+    int32_t rem_wheel;
     bool started;
 };
 
@@ -191,6 +194,19 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
+    /* 滚轮：只做倍率缩放，不参与加速 */
+    if (event->code == INPUT_REL_WHEEL || event->code == INPUT_REL_HWHEEL) {
+        int32_t v = event->value;
+        if (v == 0 || g_rt.scroll == 100) {
+            return ZMK_INPUT_PROC_CONTINUE;
+        }
+        int32_t scaled = v * g_rt.scroll + d->rem_wheel;
+        int32_t out = scaled / 100;
+        d->rem_wheel = scaled - out * 100;
+        event->value = (int16_t)out;
+        return ZMK_INPUT_PROC_CONTINUE;
+    }
+
     int32_t *rem;
     switch (event->code) {
     case INPUT_REL_X:
@@ -248,9 +264,10 @@ static void ta_puts(const struct device *uart, const char *s) {
 static void ta_print_cfg(const struct device *uart) {
     char buf[200];
     snprintf(buf, sizeof(buf),
-             "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d\r\n",
+             "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
+             "scroll=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve);
+             g_rt.smooth, g_rt.curve, g_rt.scroll);
     ta_puts(uart, buf);
 }
 
@@ -275,6 +292,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.smooth = v;
     } else if (!strcmp(name, "curve")) {
         g_rt.curve = v;
+    } else if (!strcmp(name, "scroll")) {
+        g_rt.scroll = v;
     } else {
         return false;
     }
@@ -291,7 +310,7 @@ static void ta_cmd(const struct device *uart, char *line) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
         ta_puts(uart, "commands: get | set <name> <val> | reset | help\r\n");
-        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
