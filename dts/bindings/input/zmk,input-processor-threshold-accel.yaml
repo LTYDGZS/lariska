@@ -12,6 +12,9 @@ properties:
     required: true
     const: 0
 
+  track-remainders:
+    type: boolean
+
   t1:
     type: int
     default: 2000
