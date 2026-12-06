@@ -73,13 +73,13 @@
     keymap {
         compatible = "zmk,keymap";
 
-        BASE {
-           bindings = <
-                &ta_btn 0
-                &ta_btn 1
-                &ta_btn 2
-                &ta_btn 3
-                &ta_btn 4
+             BASE {
+            bindings = <
+                &mkp LCLK
+                &mkp RCLK
+                &mkp MCLK
+                &u_lt_mouse 1 MB4
+                &u_lt_mouse 2 MB5
             >;
             sensor-bindings = <&rot_enc>;
         };
