@@ -1,0 +1,59 @@
+description: |
+  ZMK 输入处理器：阈值倍率加速 + 全局加速度
+
+  速度分三段给不同增益：
+    v <  t1        -> 1.0x
+    t1 <= v < t2   -> k1%
+    v >= t2        -> k1% * k2%
+
+  再乘上全局加速度曲线（可关闭：把 accel-gmin 和 accel-gmax 设成相同的值）
+
+  速度单位是 counts/秒（1000 DPI 下，1 cm/s 约等于 394 counts/s）
+
+compatible: "zmk,input-processor-threshold-accel"
+
+properties:
+  t1:
+    type: int
+    default: 2000
+    description: 阈值1（counts/秒）。低于此速度保持 1.0x
+
+  t2:
+    type: int
+    default: 10000
+    description: 阈值2（counts/秒）。高于此速度使用 k1*k2
+
+  k1:
+    type: int
+    default: 200
+    description: 第一段增益，百分比（200 = 2.0x）
+
+  k2:
+    type: int
+    default: 400
+    description: 第二段叠乘倍率，百分比（400 = 4.0x，配合 k1=200 得到 8.0x）
+
+  accel-gmin:
+    type: int
+    default: 100
+    description: 全局加速度在低速端的增益（百分比）
+
+  accel-gmax:
+    type: int
+    default: 100
+    description: 全局加速度在高速端的增益（百分比）。等于 accel-gmin 时该功能关闭
+
+  accel-vmin:
+    type: int
+    default: 0
+    description: 全局加速度起始速度（counts/秒）
+
+  accel-vmax:
+    type: int
+    default: 6000
+    description: 全局加速度到达最大增益的速度（counts/秒）
+
+  smoothing:
+    type: int
+    default: 3
+    description: 速度低通滤波的移位（0=不平滑，3=平滑，越大越稳但越迟钝）

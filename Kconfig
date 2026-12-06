@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+config ZMK_INPUT_PROCESSOR_THRESHOLD_ACCEL
+    bool "阈值倍率加速输入处理器"
+    default y if DT_HAS_ZMK_INPUT_PROCESSOR_THRESHOLD_ACCEL_ENABLED
+    depends on ZMK_POINTING
+    help
+      按指针移动速度分段施加增益，并可选叠加全局加速度曲线。
