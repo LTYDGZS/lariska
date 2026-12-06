@@ -50,6 +50,7 @@
 
     threshold_accel: threshold_accel {
         compatible = "zmk,input-processor-threshold-accel";
+        #input-processor-cells = <0>;
         t1 = <2000>;
         t2 = <10000>;
         k1 = <200>;
