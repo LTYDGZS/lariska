@@ -6,3 +6,9 @@ config ZMK_INPUT_PROCESSOR_THRESHOLD_ACCEL
     depends on ZMK_POINTING
     help
       按指针移动速度分段施加增益，并可选叠加全局加速度曲线。
+
+config ZMK_BEHAVIOR_TA_BTN
+    bool "可运行时重映射的鼠标按键行为"
+    default y if DT_HAS_ZMK_BEHAVIOR_TA_BTN_ENABLED
+    help
+      通过 &ta_btn <0..4> 绑定物理按键，实际发送的鼠标键由运行时表决定。

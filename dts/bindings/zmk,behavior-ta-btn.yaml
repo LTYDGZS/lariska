@@ -1,0 +1,11 @@
+description: |
+  可运行时重映射的鼠标按键行为。
+  参数：物理按键编号 0..4（对应 kscan 的 5 个按键）
+
+compatible: "zmk,behavior-ta-btn"
+
+properties:
+  "#binding-cells":
+    type: int
+    required: true
+    const: 1

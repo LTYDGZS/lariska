@@ -54,13 +54,30 @@ struct ta_rt {
     int32_t speed;   /* 全局基础倍率（百分比，100 = 1:1） */
     int32_t decay;   /* 加速衰减：-1..-100，每帧掉落百分比，越负衰减越快 */
     int32_t dpi;     /* 传感器 CPI，50 ~ 26000 */
+    int32_t btn[5];  /* 5 个物理按键的映射：0=禁用 1=左 2=右 3=中 4=侧4 5=侧5 */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
     .scroll = 100, .speed = 100, .decay = -6, .dpi = 1200,
+    .btn = {1, 2, 3, 4, 5},
 };
+
+/* 供 btn_remap.c 使用 */
+uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
+
+static void ta_sync_btn_map(void) {
+    for (int i = 0; i < 5; i++) {
+        int32_t v = g_rt.btn[i];
+        if (v < 0) {
+            v = 0;
+        } else if (v > 5) {
+            v = 5;
+        }
+        ta_btn_map[i] = (uint8_t)v;
+    }
+}
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
 
@@ -102,6 +119,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
             g_rt.smooth < 0 || g_rt.smooth > 8 || g_rt.dpi < 50 || g_rt.dpi > 26000) {
             g_rt = g_defaults;
         }
+        ta_sync_btn_map();
         return 0;
     }
     return -ENOENT;
@@ -358,12 +376,13 @@ static void ta_puts(const struct device *uart, const char *s) {
 }
 
 static void ta_print_cfg(const struct device *uart) {
-    char buf[200];
+    char buf[240];
     snprintf(buf, sizeof(buf),
              "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
-             "scroll=%d speed=%d decay=%d dpi=%d\r\n",
+             "scroll=%d speed=%d decay=%d dpi=%d btn0=%d btn1=%d btn2=%d btn3=%d btn4=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay, g_rt.dpi);
+             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay, g_rt.dpi, g_rt.btn[0],
+             g_rt.btn[1], g_rt.btn[2], g_rt.btn[3], g_rt.btn[4]);
     ta_puts(uart, buf);
 }
 
@@ -397,6 +416,10 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "dpi")) {
         g_rt.dpi = CLAMP(v, 50, 26000);
         ta_apply_dpi();
+    } else if (!strncmp(name, "btn", 3) && name[3] >= '0' && name[3] <= '4' && name[4] == '\0') {
+        int idx = name[3] - '0';
+        g_rt.btn[idx] = CLAMP(v, 0, 5);
+        ta_sync_btn_map();
     } else {
         return false;
     }
@@ -413,7 +436,7 @@ static void ta_cmd(const struct device *uart, char *line) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
         ta_puts(uart, "commands: get | set <name> <val> | save | reset | help\r\n");
-        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay dpi\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay dpi btn0..btn4\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
@@ -510,7 +533,13 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
             g_defaults.speed = 100;                                                                \
             g_defaults.decay = -6;                                                                 \
             g_defaults.dpi = 1200;                                                                 \
+            g_defaults.btn[0] = 1;                                                                 \
+            g_defaults.btn[1] = 2;                                                                 \
+            g_defaults.btn[2] = 3;                                                                 \
+            g_defaults.btn[3] = 4;                                                                 \
+            g_defaults.btn[4] = 5;                                                                 \
             g_rt = g_defaults;                                                                     \
+            ta_sync_btn_map();                                                                     \
             g_rt_ready = true;                                                                     \
             k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                           \
         }                                                                                          \
