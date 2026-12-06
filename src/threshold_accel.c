@@ -49,12 +49,13 @@ struct ta_rt {
     int32_t curve;   /* 0=S曲线 1=三次缓入 2=三次缓出 */
     int32_t scroll;  /* 滚轮倍率（百分比，100 = 原速） */
     int32_t speed;   /* 全局基础倍率（百分比，100 = 1:1） */
+    int32_t decay;   /* 加速衰减：负数，-1..-8，越负衰减越快 */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
-    .scroll = 100, .speed = 100,
+    .scroll = 100, .speed = 100, .decay = -6,
 };
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
@@ -166,24 +167,28 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         }
 
         int32_t inst = (d->accum * 1000000) / (int32_t)dt_us;
-        int32_t shift = g_rt.smooth;
-        if (shift > 8) {
-            shift = 8;
-        } else if (shift < 0) {
-            shift = 0;
+
+        /* 上升快、下降速度可调 —— decay 越负，加速越"短促" */
+        int32_t rise = g_rt.smooth;
+        if (rise < 0) {
+            rise = 0;
+        } else if (rise > 8) {
+            rise = 8;
         }
 
-        if (d->speed == 0 || shift == 0) {
+        int32_t fall = 9 + g_rt.decay;
+        if (fall < 1) {
+            fall = 1;
+        } else if (fall > 8) {
+            fall = 8;
+        }
+
+        if (d->speed == 0) {
             d->speed = inst;
+        } else if (inst >= d->speed) {
+            d->speed += (inst - d->speed) >> rise;
         } else {
-            d->speed += (inst - d->speed) >> shift;
-        }
-
-        if (d->accum == 0) {
-            d->speed -= d->speed >> 3;
-            if (d->speed < 0) {
-                d->speed = 0;
-            }
+            d->speed += (inst - d->speed) >> fall;
         }
 
         d->last_cyc = now;
@@ -276,9 +281,9 @@ static void ta_print_cfg(const struct device *uart) {
     char buf[200];
     snprintf(buf, sizeof(buf),
              "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
-             "scroll=%d speed=%d\r\n",
+             "scroll=%d speed=%d decay=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed);
+             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay);
     ta_puts(uart, buf);
 }
 
@@ -307,6 +312,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.scroll = v;
     } else if (!strcmp(name, "speed")) {
         g_rt.speed = v;
+    } else if (!strcmp(name, "decay")) {
+        g_rt.decay = v;
     } else {
         return false;
     }
@@ -323,7 +330,7 @@ static void ta_cmd(const struct device *uart, char *line) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
         ta_puts(uart, "commands: get | set <name> <val> | reset | help\r\n");
-        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
@@ -413,6 +420,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
             g_defaults.curve = 1;                                                                  \
             g_defaults.scroll = 100;                                                               \
             g_defaults.speed = 100;                                                                \
+            g_defaults.decay = -6;                                                                 \
             g_rt = g_defaults;                                                                     \
             g_rt_ready = true;                                                                     \
         }                                                                                          \
