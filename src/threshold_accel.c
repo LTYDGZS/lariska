@@ -48,12 +48,13 @@ struct ta_rt {
     int32_t smooth;
     int32_t curve;   /* 0=S曲线 1=三次缓入 2=三次缓出 */
     int32_t scroll;  /* 滚轮倍率（百分比，100 = 原速） */
+    int32_t speed;   /* 全局基础倍率（百分比，100 = 1:1） */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
-    .scroll = 100,
+    .scroll = 100, .speed = 100,
 };
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
@@ -226,10 +227,20 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
     d->accum += (val < 0) ? -val : val;
 
+    /* 限制单次位移，避免乘法溢出 */
+    if (val > 1024) {
+        val = 1024;
+    } else if (val < -1024) {
+        val = -1024;
+    }
+
     int32_t g = ta_gain_for_speed(d->speed);
-    int32_t scaled = val * g + *rem;
-    int32_t out = scaled / TA_ONE_Q8;
-    *rem = scaled - out * TA_ONE_Q8;
+
+    /* 最终增益 = 曲线增益 × 全局基础倍率 */
+    int64_t num = (int64_t)val * g * g_rt.speed + *rem;
+    int32_t den = TA_ONE_Q8 * 100;
+    int32_t out = (int32_t)(num / den);
+    *rem = (int32_t)(num - (int64_t)out * den);
 
     if (out > 32767) {
         out = 32767;
@@ -265,9 +276,9 @@ static void ta_print_cfg(const struct device *uart) {
     char buf[200];
     snprintf(buf, sizeof(buf),
              "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
-             "scroll=%d\r\n",
+             "scroll=%d speed=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve, g_rt.scroll);
+             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed);
     ta_puts(uart, buf);
 }
 
@@ -294,6 +305,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.curve = v;
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
+    } else if (!strcmp(name, "speed")) {
+        g_rt.speed = v;
     } else {
         return false;
     }
@@ -310,7 +323,7 @@ static void ta_cmd(const struct device *uart, char *line) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
         ta_puts(uart, "commands: get | set <name> <val> | reset | help\r\n");
-        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
@@ -397,7 +410,9 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
             g_defaults.vmin = DT_INST_PROP(n, accel_vmin);                                         \
             g_defaults.vmax = DT_INST_PROP(n, accel_vmax);                                         \
             g_defaults.smooth = DT_INST_PROP(n, smoothing);                                        \
-            g_defaults.curve = 0;                                                                  \
+            g_defaults.curve = 1;                                                                  \
+            g_defaults.scroll = 100;                                                               \
+            g_defaults.speed = 100;                                                                \
             g_rt = g_defaults;                                                                     \
             g_rt_ready = true;                                                                     \
         }                                                                                          \
