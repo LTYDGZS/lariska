@@ -51,15 +51,15 @@
     threshold_accel: threshold_accel {
         compatible = "zmk,input-processor-threshold-accel";
         #input-processor-cells = <0>;
-        t1 = <2000>;
-        t2 = <10000>;
-        k1 = <200>;
-        k2 = <400>;
+                t1 = <12000>;
+        t2 = <30000>;
+        k1 = <150>;
+        k2 = <200>;
         accel-gmin = <100>;
         accel-gmax = <100>;
         accel-vmin = <0>;
         accel-vmax = <6000>;
-        smoothing = <3>;
+        smoothing = <2>;
     };
 
     mou0_mmv_il {
