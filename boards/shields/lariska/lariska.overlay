@@ -158,7 +158,7 @@ encoder: &qdec0 {
 // 	};
 // };
 
-/ {
+
     zephyr_udc0: &usbd {
         status = "okay";
 
