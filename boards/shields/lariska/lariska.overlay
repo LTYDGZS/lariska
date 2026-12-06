@@ -167,3 +167,10 @@ zephyr_udc0: &usbd {
 	};
 };
 
+	behaviors {
+		ta_btn: ta_btn {
+			compatible = "zmk,behavior-ta-btn";
+			#binding-cells = <1>;
+		};
+	};
+};
