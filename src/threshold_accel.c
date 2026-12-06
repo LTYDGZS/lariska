@@ -25,6 +25,7 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/drivers/uart.h>
+#include <zephyr/settings/settings.h>
 #include <drivers/input_processor.h>
 
 #include <string.h>
@@ -59,6 +60,50 @@ static struct ta_rt g_rt = {
 };
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
+
+/* ---------- 参数持久化（NVS / settings） ---------- */
+
+static void ta_save_now(void);
+
+static void ta_save_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+    ta_save_now();
+}
+
+static K_WORK_DELAYABLE_DEFINE(ta_save_work, ta_save_work_handler);
+
+static void ta_save_now(void) {
+    settings_save_one("ta/rt", &g_rt, sizeof(g_rt));
+}
+
+/* 延迟自动保存：连续修改时只在最后一次之后写一次 flash */
+static void ta_save_deferred(void) {
+    k_work_reschedule(&ta_save_work, K_MSEC(2500));
+}
+
+static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb read_cb,
+                               void *cb_arg) {
+    const char *next;
+
+    if (settings_name_steq(name, "rt", &next) && !next) {
+        if (len != sizeof(struct ta_rt)) {
+            return -EINVAL;
+        }
+        if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
+            return -EIO;
+        }
+        /* 简单合法性检查 */
+        if (g_rt.t2 <= g_rt.t1 || g_rt.k1 < 50 || g_rt.speed < 10 || g_rt.decay > -1 ||
+            g_rt.decay < -9 || g_rt.curve < 0 || g_rt.curve > 2) {
+            /* 数据异常，保留当前默认值 */
+            g_rt = g_defaults;
+        }
+        return 0;
+    }
+    return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(ta_cfg, "ta", NULL, ta_settings_load_cb, NULL, NULL);
 
 struct ta_data {
     uint32_t last_cyc;
@@ -329,11 +374,12 @@ static void ta_cmd(const struct device *uart, char *line) {
     if (!strcmp(cmd, "get")) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
-        ta_puts(uart, "commands: get | set <name> <val> | reset | help\r\n");
+        ta_puts(uart, "commands: get | set <name> <val> | save | reset | help\r\n");
         ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
+        ta_save_now();
         ta_puts(uart, "reset ok\r\n");
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "set")) {
@@ -345,11 +391,15 @@ static void ta_cmd(const struct device *uart, char *line) {
         }
         int32_t v = (int32_t)atoi(val);
         if (ta_set(name, v)) {
+            ta_save_deferred();
             ta_puts(uart, "ok\r\n");
             ta_print_cfg(uart);
         } else {
             ta_puts(uart, "err: unknown name\r\n");
         }
+    } else if (!strcmp(cmd, "save")) {
+        ta_save_now();
+        ta_puts(uart, "saved\r\n");
     } else {
         ta_puts(uart, "err: unknown command (try help)\r\n");
     }
