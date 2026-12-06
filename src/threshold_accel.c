@@ -55,13 +55,14 @@ struct ta_rt {
     int32_t decay;   /* 加速衰减：-1..-100，每帧掉落百分比，越负衰减越快 */
     int32_t dpi;     /* 传感器 CPI，50 ~ 26000 */
     int32_t btn[5];  /* 5 个物理按键的映射：0=禁用 1=左 2=右 3=中 4=侧4 5=侧5 */
+    int32_t mode;    /* 0=速度加速 1=距离加速 */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
     .scroll = 100, .speed = 100, .decay = -6, .dpi = 1200,
-    .btn = {1, 2, 3, 4, 5},
+    .btn = {1, 2, 3, 4, 5}, .mode = 1,
 };
 
 /* 供 btn_remap.c 使用 */
@@ -116,7 +117,8 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         /* 合法性检查：只拦明显损坏的数据 */
         if (g_rt.t2 <= 0 || g_rt.k1 < 1 || g_rt.k2 < 1 || g_rt.speed < 1 ||
             g_rt.decay > -1 || g_rt.decay < -100 || g_rt.curve < 0 || g_rt.curve > 2 ||
-            g_rt.smooth < 0 || g_rt.smooth > 8 || g_rt.dpi < 50 || g_rt.dpi > 26000) {
+            g_rt.smooth < 0 || g_rt.smooth > 8 || g_rt.dpi < 50 || g_rt.dpi > 26000 ||
+            g_rt.mode < 0 || g_rt.mode > 1) {
             g_rt = g_defaults;
         }
         ta_sync_btn_map();
@@ -158,6 +160,8 @@ struct ta_data {
     int32_t rem_x;
     int32_t rem_y;
     int32_t rem_wheel;
+    int32_t dist;    /* 距离模式：本次连续移动累计的 counts */
+    int32_t idle;    /* 距离模式：连续空帧计数 */
     bool started;
 };
 
@@ -278,14 +282,34 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             drop = 100;
         }
 
-        if (d->speed == 0) {
-            d->speed = inst;
-        } else if (inst >= d->speed) {
-            d->speed += (inst - d->speed) >> rise;
+        if (g_rt.mode == 1) {
+            /* ---- 距离模式：累计本次连续移动的位移，停手就清零 ---- */
+            if (d->accum == 0) {
+                d->idle++;
+                if (d->idle > 25 && drop > 0) {
+                    /* 约 25ms 内没有移动 → 本次行程结束 */
+                    d->dist = 0;
+                    d->idle = 0;
+                }
+            } else {
+                d->idle = 0;
+                d->dist += d->accum;
+                if (d->dist > 2000000) {
+                    d->dist = 2000000;
+                }
+            }
+            d->speed = d->dist;
         } else {
-            d->speed -= (d->speed * drop) / 100;
-            if (d->speed < inst) {
+            /* ---- 速度模式：按 counts/秒 估算瞬时速度 ---- */
+            if (d->speed == 0) {
                 d->speed = inst;
+            } else if (inst >= d->speed) {
+                d->speed += (inst - d->speed) >> rise;
+            } else {
+                d->speed -= (d->speed * drop) / 100;
+                if (d->speed < inst) {
+                    d->speed = inst;
+                }
             }
         }
 
@@ -379,10 +403,11 @@ static void ta_print_cfg(const struct device *uart) {
     char buf[240];
     snprintf(buf, sizeof(buf),
              "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
-             "scroll=%d speed=%d decay=%d dpi=%d btn0=%d btn1=%d btn2=%d btn3=%d btn4=%d\r\n",
+             "scroll=%d speed=%d decay=%d dpi=%d mode=%d "
+             "btn0=%d btn1=%d btn2=%d btn3=%d btn4=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay, g_rt.dpi, g_rt.btn[0],
-             g_rt.btn[1], g_rt.btn[2], g_rt.btn[3], g_rt.btn[4]);
+             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay, g_rt.dpi, g_rt.mode,
+             g_rt.btn[0], g_rt.btn[1], g_rt.btn[2], g_rt.btn[3], g_rt.btn[4]);
     ta_puts(uart, buf);
 }
 
@@ -416,6 +441,8 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "dpi")) {
         g_rt.dpi = CLAMP(v, 50, 26000);
         ta_apply_dpi();
+    } else if (!strcmp(name, "mode")) {
+        g_rt.mode = CLAMP(v, 0, 1);
     } else if (!strncmp(name, "btn", 3) && name[3] >= '0' && name[3] <= '4' && name[4] == '\0') {
         int idx = name[3] - '0';
         g_rt.btn[idx] = CLAMP(v, 0, 5);
@@ -538,6 +565,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
             g_defaults.btn[2] = 3;                                                                 \
             g_defaults.btn[3] = 4;                                                                 \
             g_defaults.btn[4] = 5;                                                                 \
+            g_defaults.mode = 1;                                                                   \
             g_rt = g_defaults;                                                                     \
             ta_sync_btn_map();                                                                     \
             g_rt_ready = true;                                                                     \
