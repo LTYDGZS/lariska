@@ -1,35 +1,60 @@
 /*
- * Threshold-based acceleration input processor for ZMK  (v2: smoothstep)
+ * Threshold-based acceleration input processor for ZMK  (v4)
  *
- * 曲线：
- *   v <= t1         -> 1.0x        严格 1:1
- *   t1 < v < t2     -> smoothstep  从 1.0x 平滑升到 max
- *   v >= t2         -> max = k1*k2
+ * 曲线：两段阈值 + 可切换的过渡曲线
+ *
+ *   1) v <= t1   : 严格 1.0x
+ *   2) t1 .. 中点 : 形状函数从 1.0x 升到 k1
+ *   3) 中点 .. t2 : 形状函数从 k1 升到 k1*k2
+ *   4) v >= t2   : 封顶 k1*k2
+ *
+ * curve 参数（运行时可切）：
+ *   0 = 平滑 S 曲线   s = t^2 (3 - 2t)      （默认，两端都缓）
+ *   1 = 三次缓入      s = t^3               （前段更保守，后段更猛）
+ *   2 = 三次缓出      s = 1 - (1-t)^3       （前段起得快，后段封住）
+ *
+ * 串口命令（USB CDC ACM）：
+ *   get | set <name> <val> | reset | help
+ *   names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/drivers/uart.h>
 #include <drivers/input_processor.h>
+
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_ONE_Q8 256
 
-struct ta_config {
+struct ta_rt {
     int32_t t1;
     int32_t t2;
-    int32_t k1_q8;
-    int32_t max_q8;
-    int32_t accel_gmin_q8;
-    int32_t accel_gmax_q8;
-    int32_t accel_vmin;
-    int32_t accel_vmax;
-    uint8_t shift;
+    int32_t k1;      /* 百分比 */
+    int32_t k2;      /* 百分比 */
+    int32_t gmin;
+    int32_t gmax;
+    int32_t vmin;
+    int32_t vmax;
+    int32_t smooth;
+    int32_t curve;   /* 0=S曲线 1=三次缓入 2=三次缓出 */
 };
+
+static struct ta_rt g_rt = {
+    .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
+    .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
+};
+static struct ta_rt g_defaults;
+static bool g_rt_ready;
 
 struct ta_data {
     uint32_t last_cyc;
@@ -40,36 +65,72 @@ struct ta_data {
     bool started;
 };
 
-static int32_t ta_gain_for_speed(const struct ta_config *cfg, int32_t v) {
-    int32_t g;
+static int32_t to_q8(int32_t pct) { return (pct * TA_ONE_Q8) / 100; }
 
-    if (v <= cfg->t1) {
-        g = TA_ONE_Q8;
-    } else if (v >= cfg->t2 || cfg->t2 <= cfg->t1) {
-        g = cfg->max_q8;
-    } else {
-        int32_t t = ((v - cfg->t1) * TA_ONE_Q8) / (cfg->t2 - cfg->t1);
-        if (t < 0) {
-            t = 0;
-        } else if (t > TA_ONE_Q8) {
-            t = TA_ONE_Q8;
-        }
-        int32_t t_sq = (t * t) / TA_ONE_Q8;
-        int32_t s = (t_sq * (3 * TA_ONE_Q8 - 2 * t)) / TA_ONE_Q8;
-        g = TA_ONE_Q8 + (((cfg->max_q8 - TA_ONE_Q8) * s) / TA_ONE_Q8);
+/* 形状函数：输入 t (0..256)，输出 s (0..256) */
+static int32_t ta_shape(int32_t t) {
+    if (t < 0) {
+        t = 0;
+    } else if (t > TA_ONE_Q8) {
+        t = TA_ONE_Q8;
     }
 
-    if (cfg->accel_vmax > cfg->accel_vmin) {
+    int32_t t2 = (t * t) / TA_ONE_Q8;   /* t^2 */
+
+    if (g_rt.curve == 1) {
+        /* 三次缓入：t^3 */
+        return (t2 * t) / TA_ONE_Q8;
+    } else if (g_rt.curve == 2) {
+        /* 三次缓出：1 - (1-t)^3 */
+        int32_t u = TA_ONE_Q8 - t;
+        int32_t u2 = (u * u) / TA_ONE_Q8;
+        int32_t u3 = (u2 * u) / TA_ONE_Q8;
+        return TA_ONE_Q8 - u3;
+    }
+
+    /* 默认：平滑 S 曲线 t^2 (3 - 2t) */
+    return (t2 * (3 * TA_ONE_Q8 - 2 * t)) / TA_ONE_Q8;
+}
+
+/* 在 [a,b] 区间内插值，range_q8 为增益变化量 */
+static int32_t ta_interp(int32_t v, int32_t a, int32_t b, int32_t range_q8) {
+    if (b <= a) {
+        return range_q8;
+    }
+    int32_t t = ((v - a) * TA_ONE_Q8) / (b - a);
+    return (range_q8 * ta_shape(t)) / TA_ONE_Q8;
+}
+
+static int32_t ta_gain_for_speed(int32_t v) {
+    int32_t k1_q8 = to_q8(g_rt.k1);
+    int32_t max_q8 = (g_rt.k1 * g_rt.k2 * TA_ONE_Q8) / 10000;
+    int32_t t1 = g_rt.t1;
+    int32_t t2 = g_rt.t2;
+    int32_t mid = (t1 + t2) / 2;
+    int32_t g;
+
+    if (v <= t1) {
+        g = TA_ONE_Q8;
+    } else if (v >= t2) {
+        g = max_q8;
+    } else if (v <= mid) {
+        g = TA_ONE_Q8 + ta_interp(v, t1, mid, k1_q8 - TA_ONE_Q8);
+    } else {
+        g = k1_q8 + ta_interp(v, mid, t2, max_q8 - k1_q8);
+    }
+
+    /* 全局加速度（可选，默认关闭） */
+    if (g_rt.vmax > g_rt.vmin && (g_rt.gmin != 100 || g_rt.gmax != 100)) {
         int32_t t;
-        if (v <= cfg->accel_vmin) {
+        if (v <= g_rt.vmin) {
             t = 0;
-        } else if (v >= cfg->accel_vmax) {
+        } else if (v >= g_rt.vmax) {
             t = TA_ONE_Q8;
         } else {
-            t = ((v - cfg->accel_vmin) * TA_ONE_Q8) / (cfg->accel_vmax - cfg->accel_vmin);
+            t = ((v - g_rt.vmin) * TA_ONE_Q8) / (g_rt.vmax - g_rt.vmin);
         }
-        int32_t ag = cfg->accel_gmin_q8 +
-                     (((cfg->accel_gmax_q8 - cfg->accel_gmin_q8) * t) / TA_ONE_Q8);
+        int32_t ag = to_q8(g_rt.gmin) +
+                     (((to_q8(g_rt.gmax) - to_q8(g_rt.gmin)) * t) / TA_ONE_Q8);
         g = (g * ag) / TA_ONE_Q8;
     }
 
@@ -78,7 +139,6 @@ static int32_t ta_gain_for_speed(const struct ta_config *cfg, int32_t v) {
 
 static int ta_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
                            uint32_t param2, struct zmk_input_processor_state *state) {
-    const struct ta_config *cfg = dev->config;
     struct ta_data *d = dev->data;
 
     ARG_UNUSED(param1);
@@ -94,9 +154,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             return ZMK_INPUT_PROC_CONTINUE;
         }
 
-        uint32_t dt_cyc = now - d->last_cyc;
-        uint32_t dt_us = k_cyc_to_us_floor32(dt_cyc);
-
+        uint32_t dt_us = k_cyc_to_us_floor32(now - d->last_cyc);
         if (dt_us < 200) {
             dt_us = 200;
         } else if (dt_us > 10000) {
@@ -104,11 +162,17 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         }
 
         int32_t inst = (d->accum * 1000000) / (int32_t)dt_us;
+        int32_t shift = g_rt.smooth;
+        if (shift > 8) {
+            shift = 8;
+        } else if (shift < 0) {
+            shift = 0;
+        }
 
-        if (d->speed == 0) {
+        if (d->speed == 0 || shift == 0) {
             d->speed = inst;
         } else {
-            d->speed += (inst - d->speed) >> cfg->shift;
+            d->speed += (inst - d->speed) >> shift;
         }
 
         if (d->accum == 0) {
@@ -146,8 +210,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
     d->accum += (val < 0) ? -val : val;
 
-    int32_t g = ta_gain_for_speed(cfg, d->speed);
-
+    int32_t g = ta_gain_for_speed(d->speed);
     int32_t scaled = val * g + *rem;
     int32_t out = scaled / TA_ONE_Q8;
     *rem = scaled - out * TA_ONE_Q8;
@@ -159,7 +222,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     }
 
     event->value = (int16_t)out;
-
     return ZMK_INPUT_PROC_CONTINUE;
 }
 
@@ -167,20 +229,162 @@ static struct zmk_input_processor_driver_api ta_api = {
     .handle_event = ta_handle_event,
 };
 
+/* ---------- 串口命令接口 ---------- */
+
+#if DT_NODE_EXISTS(DT_NODELABEL(cdc_acm_uart0))
+#define TA_HAS_CDC 1
+#else
+#define TA_HAS_CDC 0
+#endif
+
+#if TA_HAS_CDC
+
+static void ta_puts(const struct device *uart, const char *s) {
+    while (*s) {
+        uart_poll_out(uart, (unsigned char)*s++);
+    }
+}
+
+static void ta_print_cfg(const struct device *uart) {
+    char buf[200];
+    snprintf(buf, sizeof(buf),
+             "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d\r\n",
+             g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
+             g_rt.smooth, g_rt.curve);
+    ta_puts(uart, buf);
+}
+
+static bool ta_set(const char *name, int32_t v) {
+    if (!strcmp(name, "t1")) {
+        g_rt.t1 = v;
+    } else if (!strcmp(name, "t2")) {
+        g_rt.t2 = v;
+    } else if (!strcmp(name, "k1")) {
+        g_rt.k1 = v;
+    } else if (!strcmp(name, "k2")) {
+        g_rt.k2 = v;
+    } else if (!strcmp(name, "gmin")) {
+        g_rt.gmin = v;
+    } else if (!strcmp(name, "gmax")) {
+        g_rt.gmax = v;
+    } else if (!strcmp(name, "vmin")) {
+        g_rt.vmin = v;
+    } else if (!strcmp(name, "vmax")) {
+        g_rt.vmax = v;
+    } else if (!strcmp(name, "smooth")) {
+        g_rt.smooth = v;
+    } else if (!strcmp(name, "curve")) {
+        g_rt.curve = v;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static void ta_cmd(const struct device *uart, char *line) {
+    char *cmd = strtok(line, " ");
+    if (!cmd) {
+        return;
+    }
+
+    if (!strcmp(cmd, "get")) {
+        ta_print_cfg(uart);
+    } else if (!strcmp(cmd, "help")) {
+        ta_puts(uart, "commands: get | set <name> <val> | reset | help\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve\r\n");
+        ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
+    } else if (!strcmp(cmd, "reset")) {
+        g_rt = g_defaults;
+        ta_puts(uart, "reset ok\r\n");
+        ta_print_cfg(uart);
+    } else if (!strcmp(cmd, "set")) {
+        char *name = strtok(NULL, " ");
+        char *val = strtok(NULL, " ");
+        if (!name || !val) {
+            ta_puts(uart, "err: set <name> <val>\r\n");
+            return;
+        }
+        int32_t v = (int32_t)atoi(val);
+        if (ta_set(name, v)) {
+            ta_puts(uart, "ok\r\n");
+            ta_print_cfg(uart);
+        } else {
+            ta_puts(uart, "err: unknown name\r\n");
+        }
+    } else {
+        ta_puts(uart, "err: unknown command (try help)\r\n");
+    }
+}
+
+K_THREAD_STACK_DEFINE(ta_cmd_stack, 1024);
+static struct k_thread ta_cmd_thread_data;
+
+static void ta_cmd_thread(void *p1, void *p2, void *p3) {
+    const struct device *uart = DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart0));
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    if (!device_is_ready(uart)) {
+        return;
+    }
+
+    k_msleep(3000);
+
+    char line[64];
+    int n = 0;
+
+    for (;;) {
+        unsigned char ch;
+        if (uart_poll_in(uart, &ch) == 0) {
+            if (ch == '\r' || ch == '\n') {
+                if (n > 0) {
+                    line[n] = '\0';
+                    ta_cmd(uart, line);
+                    n = 0;
+                }
+            } else if (n < (int)sizeof(line) - 1) {
+                line[n++] = (char)ch;
+            }
+        } else {
+            k_msleep(5);
+        }
+    }
+}
+
+static int ta_cmd_start(void) {
+    k_thread_create(&ta_cmd_thread_data, ta_cmd_stack, K_THREAD_STACK_SIZEOF(ta_cmd_stack),
+                    ta_cmd_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(10), 0, K_NO_WAIT);
+    return 0;
+}
+
+SYS_INIT(ta_cmd_start, APPLICATION, 90);
+
+#endif /* TA_HAS_CDC */
+
+/* ---------- 实例化 ---------- */
+
 #define TA_INST(n)                                                                                 \
-    static const struct ta_config ta_config_##n = {                                                \
-        .t1 = DT_INST_PROP(n, t1),                                                                 \
-        .t2 = DT_INST_PROP(n, t2),                                                                 \
-        .k1_q8 = (DT_INST_PROP(n, k1) * TA_ONE_Q8) / 100,                                          \
-        .max_q8 = ((DT_INST_PROP(n, k1) * DT_INST_PROP(n, k2)) * TA_ONE_Q8) / 10000,               \
-        .accel_gmin_q8 = (DT_INST_PROP(n, accel_gmin) * TA_ONE_Q8) / 100,                          \
-        .accel_gmax_q8 = (DT_INST_PROP(n, accel_gmax) * TA_ONE_Q8) / 100,                          \
-        .accel_vmin = DT_INST_PROP(n, accel_vmin),                                                 \
-        .accel_vmax = DT_INST_PROP(n, accel_vmax),                                                 \
-        .shift = DT_INST_PROP(n, smoothing),                                                       \
-    };                                                                                             \
     static struct ta_data ta_data_##n;                                                             \
-    DEVICE_DT_INST_DEFINE(n, NULL, NULL, &ta_data_##n, &ta_config_##n, POST_KERNEL,                \
+    static int ta_init_##n(const struct device *dev) {                                             \
+        ARG_UNUSED(dev);                                                                           \
+        if (!g_rt_ready) {                                                                         \
+            g_defaults.t1 = DT_INST_PROP(n, t1);                                                   \
+            g_defaults.t2 = DT_INST_PROP(n, t2);                                                   \
+            g_defaults.k1 = DT_INST_PROP(n, k1);                                                   \
+            g_defaults.k2 = DT_INST_PROP(n, k2);                                                   \
+            g_defaults.gmin = DT_INST_PROP(n, accel_gmin);                                         \
+            g_defaults.gmax = DT_INST_PROP(n, accel_gmax);                                         \
+            g_defaults.vmin = DT_INST_PROP(n, accel_vmin);                                         \
+            g_defaults.vmax = DT_INST_PROP(n, accel_vmax);                                         \
+            g_defaults.smooth = DT_INST_PROP(n, smoothing);                                        \
+            g_defaults.curve = 0;                                                                  \
+            g_rt = g_defaults;                                                                     \
+            g_rt_ready = true;                                                                     \
+        }                                                                                          \
+        return 0;                                                                                  \
+    }                                                                                              \
+    DEVICE_DT_INST_DEFINE(n, ta_init_##n, NULL, &ta_data_##n, NULL, POST_KERNEL,                   \
                           CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &ta_api);
 
 DT_INST_FOREACH_STATUS_OKAY(TA_INST)
