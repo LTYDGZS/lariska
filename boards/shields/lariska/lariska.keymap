@@ -48,15 +48,27 @@
         };
     };
 
+    threshold_accel: threshold_accel {
+        compatible = "zmk,input-processor-threshold-accel";
+        t1 = <2000>;
+        t2 = <10000>;
+        k1 = <200>;
+        k2 = <400>;
+        accel-gmin = <100>;
+        accel-gmax = <100>;
+        accel-vmin = <0>;
+        accel-vmax = <6000>;
+        smoothing = <3>;
+    };
+
     mou0_mmv_il {
         compatible = "zmk,input-listener";
         device = <&mou0>;
         limiter {
-                layers = <BASE VOLUME ADDIONAL>;
-                input-processors = <&zip_report_rate_limit 15>;
+            layers = <BASE VOLUME ADDIONAL>;
+            input-processors = <&threshold_accel &zip_report_rate_limit 15>;
         };
     };
-
     keymap {
         compatible = "zmk,keymap";
 
