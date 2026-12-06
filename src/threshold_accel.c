@@ -26,6 +26,8 @@
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/drivers/sensor.h>
+#include <paw3395.h>
 #include <drivers/input_processor.h>
 
 #include <string.h>
@@ -51,12 +53,13 @@ struct ta_rt {
     int32_t scroll;  /* 滚轮倍率（百分比，100 = 原速） */
     int32_t speed;   /* 全局基础倍率（百分比，100 = 1:1） */
     int32_t decay;   /* 加速衰减：-1..-100，每帧掉落百分比，越负衰减越快 */
+    int32_t dpi;     /* 传感器 CPI，50 ~ 26000 */
 };
 
 static struct ta_rt g_rt = {
     .t1 = 12000, .t2 = 30000, .k1 = 150, .k2 = 200,
     .gmin = 100, .gmax = 100, .vmin = 0, .vmax = 6000, .smooth = 2, .curve = 1,
-    .scroll = 100, .speed = 100, .decay = -6,
+    .scroll = 100, .speed = 100, .decay = -6, .dpi = 1200,
 };
 static struct ta_rt g_defaults;
 static bool g_rt_ready;
@@ -96,7 +99,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         /* 合法性检查：只拦明显损坏的数据 */
         if (g_rt.t2 <= 0 || g_rt.k1 < 1 || g_rt.k2 < 1 || g_rt.speed < 1 ||
             g_rt.decay > -1 || g_rt.decay < -100 || g_rt.curve < 0 || g_rt.curve > 2 ||
-            g_rt.smooth < 0 || g_rt.smooth > 8) {
+            g_rt.smooth < 0 || g_rt.smooth > 8 || g_rt.dpi < 50 || g_rt.dpi > 26000) {
             g_rt = g_defaults;
         }
         return 0;
@@ -105,6 +108,30 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
 }
 
 SETTINGS_STATIC_HANDLER_DEFINE(ta_cfg, "ta", NULL, ta_settings_load_cb, NULL, NULL);
+
+/* ---------- DPI 运行时设置 ---------- */
+
+static const struct device *ta_mouse_dev(void) {
+    return DEVICE_DT_GET(DT_NODELABEL(mou0));
+}
+
+static bool ta_apply_dpi(void) {
+    const struct device *dev = ta_mouse_dev();
+
+    if (!dev || !device_is_ready(dev)) {
+        return false;
+    }
+
+    struct sensor_value v = {.val1 = (int32_t)g_rt.dpi, .val2 = 0};
+    return sensor_attr_set(dev, SENSOR_CHAN_ALL, (enum sensor_attribute)PAW3395_ATTR_CPI, &v) == 0;
+}
+
+static void ta_dpi_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+    ta_apply_dpi();
+}
+
+static K_WORK_DELAYABLE_DEFINE(ta_dpi_work, ta_dpi_work_handler);
 
 struct ta_data {
     uint32_t last_cyc;
@@ -334,9 +361,9 @@ static void ta_print_cfg(const struct device *uart) {
     char buf[200];
     snprintf(buf, sizeof(buf),
              "t1=%d t2=%d k1=%d k2=%d gmin=%d gmax=%d vmin=%d vmax=%d smooth=%d curve=%d "
-             "scroll=%d speed=%d decay=%d\r\n",
+             "scroll=%d speed=%d decay=%d dpi=%d\r\n",
              g_rt.t1, g_rt.t2, g_rt.k1, g_rt.k2, g_rt.gmin, g_rt.gmax, g_rt.vmin, g_rt.vmax,
-             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay);
+             g_rt.smooth, g_rt.curve, g_rt.scroll, g_rt.speed, g_rt.decay, g_rt.dpi);
     ta_puts(uart, buf);
 }
 
@@ -367,6 +394,9 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.speed = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "decay")) {
         g_rt.decay = CLAMP(v, -100, -1);
+    } else if (!strcmp(name, "dpi")) {
+        g_rt.dpi = CLAMP(v, 50, 26000);
+        ta_apply_dpi();
     } else {
         return false;
     }
@@ -383,7 +413,7 @@ static void ta_cmd(const struct device *uart, char *line) {
         ta_print_cfg(uart);
     } else if (!strcmp(cmd, "help")) {
         ta_puts(uart, "commands: get | set <name> <val> | save | reset | help\r\n");
-        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay\r\n");
+        ta_puts(uart, "names: t1 t2 k1 k2 gmin gmax vmin vmax smooth curve scroll speed decay dpi\r\n");
         ta_puts(uart, "curve: 0=smoothstep 1=cubic-in 2=cubic-out\r\n");
     } else if (!strcmp(cmd, "reset")) {
         g_rt = g_defaults;
@@ -479,8 +509,10 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
             g_defaults.scroll = 100;                                                               \
             g_defaults.speed = 100;                                                                \
             g_defaults.decay = -6;                                                                 \
+            g_defaults.dpi = 1200;                                                                 \
             g_rt = g_defaults;                                                                     \
             g_rt_ready = true;                                                                     \
+            k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                           \
         }                                                                                          \
         return 0;                                                                                  \
     }                                                                                              \
