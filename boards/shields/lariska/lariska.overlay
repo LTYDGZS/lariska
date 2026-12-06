@@ -157,3 +157,9 @@ encoder: &qdec0 {
 // 		persistant;
 // 	};
 // };
+
+/ {
+    cdc_acm_uart0: cdc_acm_uart0 {
+        compatible = "zephyr,cdc-acm-uart";
+    };
+};
