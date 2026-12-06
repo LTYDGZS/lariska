@@ -1,15 +1,10 @@
 /*
- * Threshold-based acceleration input processor for ZMK
+ * Threshold-based acceleration input processor for ZMK  (v2: smoothstep)
  *
- * 规格：
- *   v <  T1        -> 1.0x
- *   T1 <= v < T2   -> K1
- *   v >= T2        -> K1 * K2
- *
- *   再叠加全局加速度曲线（可选）：速度从 vmin 到 vmax，增益从 gmin 线性到 gmax
- *
- * 速度单位：counts / 秒
- * 增益单位：百分比整数（100 = 1.0x），内部换算成 Q8（256 = 1.0x）
+ * 曲线：
+ *   v <= t1         -> 1.0x        严格 1:1
+ *   t1 < v < t2     -> smoothstep  从 1.0x 平滑升到 max
+ *   v >= t2         -> max = k1*k2
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -25,39 +20,45 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TA_ONE_Q8 256
 
 struct ta_config {
-    int32_t t1;          /* 阈值1, counts/s */
-    int32_t t2;          /* 阈值2, counts/s */
-    int32_t k1_q8;       /* 第一段增益 (Q8) */
-    int32_t k12_q8;      /* 第二段增益 = k1*k2 (Q8) */
+    int32_t t1;
+    int32_t t2;
+    int32_t k1_q8;
+    int32_t max_q8;
     int32_t accel_gmin_q8;
     int32_t accel_gmax_q8;
     int32_t accel_vmin;
     int32_t accel_vmax;
-    uint8_t shift;       /* 速度低通滤波的移位 */
+    uint8_t shift;
 };
 
 struct ta_data {
     uint32_t last_cyc;
-    int32_t speed;       /* 平滑后的速度 counts/s */
-    int32_t accum;       /* 单次报告内的位移绝对值累计 */
-    int32_t rem_x;       /* X 轴余数 (Q8) */
-    int32_t rem_y;       /* Y 轴余数 (Q8) */
+    int32_t speed;
+    int32_t accum;
+    int32_t rem_x;
+    int32_t rem_y;
     bool started;
 };
 
 static int32_t ta_gain_for_speed(const struct ta_config *cfg, int32_t v) {
     int32_t g;
 
-    /* --- 阶段 A：阈值倍率 --- */
-    if (v >= cfg->t2) {
-        g = cfg->k12_q8;
-    } else if (v >= cfg->t1) {
-        g = cfg->k1_q8;
-    } else {
+    if (v <= cfg->t1) {
         g = TA_ONE_Q8;
+    } else if (v >= cfg->t2 || cfg->t2 <= cfg->t1) {
+        g = cfg->max_q8;
+    } else {
+        int32_t t = ((v - cfg->t1) * TA_ONE_Q8) / (cfg->t2 - cfg->t1);
+        if (t < 0) {
+            t = 0;
+        } else if (t > TA_ONE_Q8) {
+            t = TA_ONE_Q8;
+        }
+        int32_t t_sq = (t * t) / TA_ONE_Q8;
+        int32_t s = (t_sq * (3 * TA_ONE_Q8 - 2 * t)) / TA_ONE_Q8;
+        g = TA_ONE_Q8 + (((cfg->max_q8 - TA_ONE_Q8) * s) / TA_ONE_Q8);
     }
 
-    /* --- 阶段 B：全局加速度（乘性叠加） --- */
     if (cfg->accel_vmax > cfg->accel_vmin) {
         int32_t t;
         if (v <= cfg->accel_vmin) {
@@ -84,7 +85,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     ARG_UNUSED(param2);
     ARG_UNUSED(state);
 
-    /* --- 一次报告结束：更新速度估计 --- */
     if (event->sync) {
         uint32_t now = k_cycle_get_32();
         if (!d->started) {
@@ -97,7 +97,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         uint32_t dt_cyc = now - d->last_cyc;
         uint32_t dt_us = k_cyc_to_us_floor32(dt_cyc);
 
-        /* 1ms(1000Hz) ~ 10ms 之间夹紧，避免异常值 */
         if (dt_us < 200) {
             dt_us = 200;
         } else if (dt_us > 10000) {
@@ -110,6 +109,13 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             d->speed = inst;
         } else {
             d->speed += (inst - d->speed) >> cfg->shift;
+        }
+
+        if (d->accum == 0) {
+            d->speed -= d->speed >> 3;
+            if (d->speed < 0) {
+                d->speed = 0;
+            }
         }
 
         d->last_cyc = now;
@@ -146,7 +152,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     int32_t out = scaled / TA_ONE_Q8;
     *rem = scaled - out * TA_ONE_Q8;
 
-    /* HID 报告是 16 位有符号，夹紧防止溢出 */
     if (out > 32767) {
         out = 32767;
     } else if (out < -32767) {
@@ -167,7 +172,7 @@ static struct zmk_input_processor_driver_api ta_api = {
         .t1 = DT_INST_PROP(n, t1),                                                                 \
         .t2 = DT_INST_PROP(n, t2),                                                                 \
         .k1_q8 = (DT_INST_PROP(n, k1) * TA_ONE_Q8) / 100,                                          \
-        .k12_q8 = ((DT_INST_PROP(n, k1) * DT_INST_PROP(n, k2)) * TA_ONE_Q8) / 10000,               \
+        .max_q8 = ((DT_INST_PROP(n, k1) * DT_INST_PROP(n, k2)) * TA_ONE_Q8) / 10000,               \
         .accel_gmin_q8 = (DT_INST_PROP(n, accel_gmin) * TA_ONE_Q8) / 100,                          \
         .accel_gmax_q8 = (DT_INST_PROP(n, accel_gmax) * TA_ONE_Q8) / 100,                          \
         .accel_vmin = DT_INST_PROP(n, accel_vmin),                                                 \
