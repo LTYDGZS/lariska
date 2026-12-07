@@ -1,16 +1,21 @@
 /*
- * Windows Pointer Ballistics —— MCU 实现
+ * Windows Pointer Ballistics -- MCU implementation
  *
- * 严格按 SmoothMouseXCurve / SmoothMouseYCurve 的 5 个关键点分段线性插值，
- * 不使用任何连续函数拟合；超出第 5 点用最后两点斜率线性外推。
+ * Strictly reproduces SmoothMouseXCurve / SmoothMouseYCurve:
+ *   - 5 key points, piecewise-linear interpolation (no continuous fit)
+ *   - beyond point 5: linear extrapolation with last-two-points slope
+ *   - speed = |(dx,dy)| / dt, dt from hardware cycle counter
+ *   - ONE scalar gain applied to the whole vector (never per-axis)
+ *   - wmouse=0 -> pure passthrough
  *
- * 速度 = sqrt(dx^2 + dy^2) / dt，dt 由硬件周期计数器测得（不是 tick）。
- * 同一个标量倍率作用到 dx 和 dy，不分别独立加速 X / Y 轴。
+ * Low-speed numerical stability:
+ *   - dt clamped to [200us, ...]; long gap treated as 1ms
+ *   - speed floored at 1
+ *   - gain clamped to [1.0, 64.0]
  *
- * 低速数值稳定：
- *   - dt 下限 200us、上限按“新一笔”处理
- *   - 速度下限 1（避免 0 除法）
- *   - 倍率下限 1.0，上限 64.0（避免爆炸）
+ * Persistence:
+ *   - NVS write stalls the CPU, which can drop USB HID reports
+ *   - therefore: deferred (8s idle) + 15s cooldown between writes
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -20,11 +25,11 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/drivers/sensor.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/sys/time_units.h>
 #include <paw3395.h>
 #include <drivers/input_processor.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
-#include <zephyr/logging/log.h>
-#include <zephyr/sys/time_units.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -32,66 +37,74 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_ONE_Q8 256
 
-/* ------------------------------------------------------------------ */
-/* Windows 默认弹道曲线（16.16 定点，取每个 POINT 的 X 分量）           */
-/* ------------------------------------------------------------------ */
+/* Windows default ballistics curves (16.16 fixed point) */
 static const int32_t WIN_X[5] = {0, 0x6E15, 0x14000, 0x3DC29, 0x280000};
 static const int32_t WIN_Y[5] = {0, 0x111FD, 0x42400, 0x12FC00, 0x1BBC000};
 
-/* 第一段斜率（约 2.4889），把曲线归一化到低速 1.0x */
+/* first segment slope (~2.4889): normalises the curve so low speed == 1.0x */
 #define WIN_BASE_SLOPE ((int64_t)70141 * 65536 / 28181)
 
 /* ------------------------------------------------------------------ */
 
 struct ta_rt {
-    int32_t speed;    /* 全局基础倍率 %，100 = 1:1 */
-    int32_t scroll;   /* 滚轮倍率 % */
-    int32_t dpi;      /* 传感器 CPI */
-    int32_t wmouse;   /* 0=透传 1=加速 2=加速+过阈值2翻倍 */
-    int32_t wth1;     /* 阈值1，单位 counts/10ms */
-    int32_t wth2;     /* 阈值2，单位 counts/10ms */
-    int32_t waccel;   /* 额外倍率 % */
-    int32_t alpha;    /* 速度 EMA 平滑：0=不平滑，1..8 */
-    int32_t look;     /* 前瞻系数 k，百分比 0..200 */
-    int32_t g1;       /* 阈值1~阈值2 区间自定义倍率 %，0=沿用曲线 */
-    int32_t g2;       /* 超过阈值2 自定义倍率 %，0=沿用曲线 */
+    int32_t speed;  /* global base multiplier, percent */
+    int32_t scroll; /* wheel multiplier, percent */
+    int32_t dpi;    /* sensor CPI */
+    int32_t wmouse; /* 0=passthrough 1=curve 2=curve+double above wth2 */
+    int32_t wth1;   /* threshold 1, counts/10ms */
+    int32_t wth2;   /* threshold 2, counts/10ms */
+    int32_t waccel; /* extra multiplier, percent */
+    int32_t alpha;  /* speed EMA shift, 0 = no smoothing */
+    int32_t look;   /* lookahead k, percent */
+    int32_t g1;     /* fixed gain in [wth1,wth2), 0 = use curve */
+    int32_t g2;     /* fixed gain in [wth2,inf), 0 = use curve */
 };
 
 static struct ta_rt g_rt = {
-    .speed = 100,
-    .scroll = 100,
-    .dpi = 1200,
-    .wmouse = 1,
-    .wth1 = 6,
-    .wth2 = 10,
-    .waccel = 100,
-    .alpha = 0,
-    .look = 0,
-    .g1 = 0,
-    .g2 = 0,
+    .speed = 100, .scroll = 100, .dpi = 1200, .wmouse = 1,
+    .wth1 = 6, .wth2 = 10, .waccel = 100,
+    .alpha = 0, .look = 0, .g1 = 0, .g2 = 0,
 };
 
 static struct ta_rt g_defaults;
 
-/* 供 btn_remap.c 链接；当前 keymap 用 &mkp，不调用 */
+static int64_t g_last_save_ms;
+static bool g_dirty;
+
+/* referenced by btn_remap.c; keymap uses &mkp so it is unused at runtime */
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
 /* ------------------------------------------------------------------ */
-/* 参数持久化                                                          */
+/* persistence                                                         */
 /* ------------------------------------------------------------------ */
 
 static void ta_save_now(void);
-
-static void ta_save_work_handler(struct k_work *work) {
-    ARG_UNUSED(work);
-    ta_save_now();
-}
+static void ta_save_work_handler(struct k_work *work);
 
 static K_WORK_DELAYABLE_DEFINE(ta_save_work, ta_save_work_handler);
 
+static void ta_save_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    int64_t now = k_uptime_get();
+    if (now - g_last_save_ms < 15000) {
+        k_work_reschedule(&ta_save_work, K_MSEC(15000 - (now - g_last_save_ms)));
+        return;
+    }
+    if (!g_dirty) {
+        return;
+    }
+    g_dirty = false;
+    g_last_save_ms = now;
+    ta_save_now();
+}
+
 static void ta_save_now(void) { settings_save_one("ta/rt", &g_rt, sizeof(g_rt)); }
 
-static void ta_save_deferred(void) { k_work_reschedule(&ta_save_work, K_MSEC(2500)); }
+static void ta_save_deferred(void) {
+    g_dirty = true;
+    k_work_reschedule(&ta_save_work, K_MSEC(8000));
+}
 
 static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb read_cb,
                                void *cb_arg) {
@@ -104,7 +117,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        /* 只拦明显未初始化/损坏的数据，其余数值不做限制 */
+        /* only reject obviously uninitialised data; values otherwise unlimited */
         if (g_rt.speed <= 0 || g_rt.scroll <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000) {
             g_rt = g_defaults;
         }
@@ -138,7 +151,7 @@ static void ta_dpi_work_handler(struct k_work *work) {
 static K_WORK_DELAYABLE_DEFINE(ta_dpi_work, ta_dpi_work_handler);
 
 /* ------------------------------------------------------------------ */
-/* 整数平方根                                                          */
+/* integer sqrt                                                        */
 /* ------------------------------------------------------------------ */
 
 static uint32_t ta_isqrt(uint32_t v) {
@@ -161,7 +174,7 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 曲线                                                                */
+/* ballistics                                                          */
 /* ------------------------------------------------------------------ */
 
 static int64_t ta_win_interp(int64_t x) {
@@ -182,7 +195,6 @@ static int64_t ta_win_interp(int64_t x) {
     }
 }
 
-/* 输入 v10（counts/10ms），返回 Q8 倍率 */
 static int32_t ta_ballistics_q8(int32_t v10) {
     if (v10 <= 0) {
         return TA_ONE_Q8;
@@ -194,7 +206,7 @@ static int32_t ta_ballistics_q8(int32_t v10) {
         return TA_ONE_Q8;
     }
 
-    int64_t ratio = (y << 16) / x; /* 16.16 比例 */
+    int64_t ratio = (y << 16) / x;
     int64_t g = ratio * TA_ONE_Q8 / WIN_BASE_SLOPE;
 
     if (g < TA_ONE_Q8) {
@@ -210,7 +222,6 @@ static int32_t ta_total_gain_q8(int32_t v10) {
     int32_t g = TA_ONE_Q8;
 
     if (g_rt.wmouse != 0 && v10 >= g_rt.wth1) {
-        /* 分区自定义倍率：设了就用，没设(0)就沿用 Windows 曲线 */
         if (g_rt.wth2 > 0 && v10 >= g_rt.wth2 && g_rt.g2 > 0) {
             g = g_rt.g2 * TA_ONE_Q8 / 100;
         } else if (g_rt.wth2 > 0 && v10 < g_rt.wth2 && g_rt.g1 > 0) {
@@ -233,7 +244,7 @@ static int32_t ta_total_gain_q8(int32_t v10) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 输入处理器                                                          */
+/* input processor                                                     */
 /* ------------------------------------------------------------------ */
 
 struct ta_data {
@@ -302,24 +313,22 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         d->last_y = event->value;
     }
 
-    /* ---- 硬件周期时间戳 → dt ---- */
+    /* hardware cycle counter -> dt */
     uint32_t now = k_cycle_get_32();
     uint32_t delta = now - d->last_cyc;
     d->last_cyc = now;
 
     uint32_t dt_us = k_cyc_to_us_floor32(delta);
     if (dt_us < 200) {
-        dt_us = 200; /* 防止极短间隔导致速度爆炸 */
+        dt_us = 200;
     } else if (dt_us > 100000) {
-        dt_us = 1000; /* 停顿后第一包：按 1ms 处理，避免速度骤降为 0 */
+        dt_us = 1000;
     }
 
-    /* ---- 向量模长 ---- */
     int32_t a = d->last_x;
     int32_t b = d->last_y;
     uint32_t mag = ta_isqrt((uint32_t)(a * a) + (uint32_t)(b * b));
 
-    /* ---- 速度：counts / 10ms ---- */
     int32_t v_inst = (int32_t)(((uint64_t)mag * 10000u) / dt_us);
     if (v_inst < 1) {
         v_inst = 1;
@@ -328,7 +337,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         v_inst = 100000;
     }
 
-    /* ---- 可选 EMA ---- */
     int32_t v_ema;
     if (g_rt.alpha <= 0 || !d->has_prev) {
         v_ema = v_inst;
@@ -339,7 +347,6 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         }
     }
 
-    /* ---- 前瞻项：v_used = v + k * (v - v_prev) ---- */
     int32_t v_used = v_ema;
     if (g_rt.look > 0 && d->has_prev) {
         int64_t trend = (int64_t)(v_ema - d->v_prev) * g_rt.look / 100;
@@ -373,7 +380,7 @@ static const struct zmk_input_processor_driver_api ta_driver_api = {
 };
 
 /* ------------------------------------------------------------------ */
-/* 串口命令                                                            */
+/* serial console                                                      */
 /* ------------------------------------------------------------------ */
 
 #if DT_NODE_EXISTS(DT_NODELABEL(cdc_acm_uart0))
@@ -460,8 +467,10 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
     } else if (!strcmp(name, "dpi")) {
-        g_rt.dpi = v;
-        ta_apply_dpi();
+        if (v != g_rt.dpi) {
+            g_rt.dpi = v;
+            ta_apply_dpi();
+        }
     } else {
         return false;
     }
@@ -492,23 +501,26 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
             if (!strcmp(line, "get")) {
                 ta_print_cfg();
             } else if (!strcmp(line, "save")) {
+                g_dirty = false;
+                g_last_save_ms = k_uptime_get();
                 ta_save_now();
                 ta_puts("saved\r\n");
             } else if (!strcmp(line, "reset")) {
                 g_rt = g_defaults;
                 ta_apply_dpi();
+                g_dirty = false;
+                g_last_save_ms = k_uptime_get();
                 ta_save_now();
                 ta_puts("reset ok\r\n");
-                ta_print_cfg();
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
                 ta_puts("names: wmouse wth1 wth2 waccel alpha look g1 g2 speed scroll dpi\r\n");
                 ta_puts("v unit: counts/10ms  (1 counts/10ms = 100 counts/s)\r\n");
                 ta_puts("wmouse: 0=off 1=on 2=on+double above wth2\r\n");
-                ta_puts("alpha: 0=no smoothing, 1..8 EMA shift (lag = 2^alpha packets)\r\n");
-                ta_puts("look: 0..200%, v_used = v + look*(v-v_prev)/100\r\n");
-                ta_puts("g1: gain %% in [wth1,wth2), 0=use curve\r\n");
-                ta_puts("g2: gain %% in [wth2,+inf), 0=use curve\r\n");
+                ta_puts("alpha: 0=no smoothing, else EMA shift (lag ~ 2^alpha packets)\r\n");
+                ta_puts("look: lookahead percent, v_used = v + look*(v-v_prev)/100\r\n");
+                ta_puts("g1: fixed gain percent in [wth1,wth2), 0 = use curve\r\n");
+                ta_puts("g2: fixed gain percent in [wth2,inf), 0 = use curve\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -522,7 +534,6 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
 
                 if (ta_set(name, v)) {
                     ta_save_deferred();
-                    /* 只回一个短 ok，避免连续 set 时把 CDC 发送缓冲塞满 */
                     ta_puts("ok\r\n");
                 } else {
                     ta_puts("err: unknown name\r\n");
@@ -552,7 +563,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
 #endif /* TA_HAS_CDC */
 
 /* ------------------------------------------------------------------ */
-/* 设备初始化                                                          */
+/* device init                                                         */
 /* ------------------------------------------------------------------ */
 
 #define TA_INST(n)                                                                                 \
@@ -563,8 +574,8 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.scroll = 100;                                                                   \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.wmouse = 1;                                                                     \
-        g_defaults.wth1 = 6;                                                                      \
-        g_defaults.wth2 = 10;                                                                     \
+        g_defaults.wth1 = 6;                                                                       \
+        g_defaults.wth2 = 10;                                                                      \
         g_defaults.waccel = 100;                                                                   \
         g_defaults.alpha = 0;                                                                      \
         g_defaults.look = 0;                                                                       \
