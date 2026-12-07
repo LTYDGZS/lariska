@@ -55,6 +55,7 @@ struct ta_rt {
     int32_t tslope;     /* (legacy) first threshold line slope */
     int32_t cslope;     /* dividing curve slope -> how hard it accelerates */
     int32_t curv;       /* curvature exponent, 100 = 1.00 (linear) */
+    int32_t acc;        /* acceleration (speed derivative) boost, 0 = off */
     int32_t mult;       /* unified multiplier on the curve */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
@@ -70,6 +71,7 @@ static struct ta_rt g_rt = {
     .tslope = 200,
     .cslope = 100,  /* curve tilt, ~21 deg */
     .curv = 100,    /* 1.00 = no shaping */
+    .acc = 0,       /* acceleration term off by default */
     .mult = 100,
     .mousespeed = 100,
     .maxdelta = 127,
@@ -350,6 +352,9 @@ struct ta_data {
     uint32_t last_cyc;
     int32_t last_gain;
     bool gain_valid;
+    int32_t last_v;   /* previous speed, for the acceleration term */
+    int32_t acc_state; /* smoothed d(speed), Q8 gain units */
+    bool v_valid;
 };
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
@@ -450,6 +455,27 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         }
 
         g = ta_gain_q8(v);
+
+        /* speed-derivative term: extra punch only while the hand is speeding
+         * up. d(speed) is smoothed so single packets cannot spike the gain. */
+        if (g_rt.acc > 0) {
+            int32_t dv = d->v_valid ? (v - d->last_v) : 0;
+
+            d->last_v = v;
+            d->v_valid = true;
+
+            d->acc_state += (dv - d->acc_state) >> 2;
+
+            int64_t term = (int64_t)d->acc_state * g_rt.acc / 10;
+
+            if (term > 256) {
+                term = 256;
+            } else if (term < -256) {
+                term = -256;
+            }
+            g += (int32_t)term;
+        }
+
         g = (int32_t)(((int64_t)g * g_rt.mousespeed) / 100);
 
         if (g < 1) {
@@ -556,6 +582,8 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.cslope);
     ta_puts(" curv=");
     ta_put_fix2(g_rt.curv);
+    ta_puts(" acc=");
+    ta_put_fix2(g_rt.acc);
     ta_puts(" mult=");
     ta_put_fix2(g_rt.mult);
     ta_puts(" mousespeed=");
@@ -626,6 +654,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.cslope = v;
     } else if (!strcmp(name, "curv")) {
         g_rt.curv = v;
+    } else if (!strcmp(name, "acc")) {
+        g_rt.acc = v;
     } else if (!strcmp(name, "mult")) {
         g_rt.mult = v;
     } else if (!strcmp(name, "mousespeed")) {
@@ -687,7 +717,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: center cslope curv mult nline a1..a4 m1..m4\r\n");
+                ta_puts("names: center cslope curv acc mult nline a1..a4 m1..m4\r\n");
                 ta_puts("tslope sets the dead band, cslope sets how hard the zone acts\r\n");
                 
                 
@@ -763,6 +793,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.tslope = 200;                                                               \
         g_defaults.cslope = 100;                                                               \
         g_defaults.curv = 100;                                                                 \
+        g_defaults.acc = 0;                                                                    \
         g_defaults.center = 200;                                                               \
         g_defaults.mult = 100;                                                                 \
         g_defaults.mousespeed = 100;                                                           \
