@@ -46,9 +46,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TA_Q8 256
 
 struct ta_rt {
-    int32_t slope;      /* gain change per 1 counts/ms, Q8 (256 = +1.00x/ms) */
-    int32_t center;     /* speed where the threshold line crosses gain 1.00 */
-    int32_t mult;       /* unified multiplier on the deviation, 100 = 1.00x */
+    int32_t center;     /* crossing speed, 0.01 counts/ms */
+    int32_t tslope;     /* threshold line slope -> dead band width */
+    int32_t cslope;     /* dividing curve slope -> how hard it accelerates */
+    int32_t mult;       /* unified multiplier on the curve */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
     int32_t dpi;
@@ -56,8 +57,9 @@ struct ta_rt {
 };
 
 static struct ta_rt g_rt = {
-    .slope = 100,   /* ~21.8 deg, 0.39x per counts/ms */
     .center = 200,  /* 2.00 counts/ms */
+    .tslope = 200,  /* threshold line, ~38 deg -> +-0.64 counts/ms dead band */
+    .cslope = 100,  /* curve tilt, ~21 deg */
     .mult = 100,
     .mousespeed = 100,
     .maxdelta = 127,
@@ -117,7 +119,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.center <= 0 || g_rt.slope <= 0 || g_rt.mult <= 0 ||
+        if (g_rt.center <= 0 || g_rt.tslope <= 0 || g_rt.cslope < 0 || g_rt.mult <= 0 ||
             g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
             g_rt.scroll <= 0) {
             g_rt = g_defaults;
@@ -188,47 +190,54 @@ static uint32_t ta_isqrt(uint32_t v) {
 
 /* v = 0.01 counts/ms -> Q8 gain
  *
- * Two things live here:
+ * Two independent lines that only share the crossing point:
  *
- *   1. the threshold line (a straight reference):
- *        line = 1 + slope * (v - center) * mult
- *   2. the actual gain curve, a smooth saturated version of that line so
- *      the game feels continuous instead of running away at high speed:
- *        dev  = slope * (v - center) * mult
- *        gain = 1 + dev * MX / (MX + |dev|)          (rational tanh)
+ *   threshold line (tslope) -- picks where the zones start:
+ *       delta = 128 / tslope   [counts/ms]
+ *       inside  center +/- delta  nothing happens (gain stays 1.00)
+ *       outside it the acceleration / deceleration zone begins
  *
- * The curve crosses 1.00 at `center`, stays below it on the slow side
- * (deceleration) and above it on the fast side (acceleration), and levels
- * off at 1 +/- MX.
+ *   dividing curve (cslope) -- how hard the zone acts:
+ *       dev  = cslope * distance_past_the_threshold * mult
+ *       gain = 1 + MX * dev / (MX + |dev|)      saturating tilt
  */
 #define TA_MX 768 /* saturation = 3.00x either way */
 
 static int32_t ta_gain_q8(int32_t v) {
-    int64_t dev = (int64_t)(v - g_rt.center) * g_rt.slope / 100;
+    int32_t ts = g_rt.tslope;
+    int32_t cs = g_rt.cslope;
 
+    if (ts < 1) {
+        ts = 1;
+    }
+    if (cs < 0) {
+        cs = 0;
+    }
+
+    int64_t delta = (int64_t)12800 / ts;
+    if (delta < 5) {
+        delta = 5;
+    }
+
+    int64_t d = (int64_t)v - g_rt.center;
+    int64_t ad = d < 0 ? -d : d;
+
+    if (ad <= delta) {
+        return TA_Q8; /* dead band: exactly 1:1 */
+    }
+
+    int64_t e = ad - delta;
+    if (d < 0) {
+        e = -e;
+    }
+
+    int64_t dev = e * cs / 100;
     dev = dev * g_rt.mult / 100;
 
-    int64_t absd = dev < 0 ? -dev : dev;
-    int64_t sat = dev * TA_MX / (TA_MX + absd);
+    int64_t a = dev < 0 ? -dev : dev;
+    int64_t sat = dev * TA_MX / (TA_MX + a);
 
     int64_t g = TA_Q8 + sat;
-
-    if (g < 4) {
-        g = 4; /* 0.016x floor */
-    }
-    if (g > 16384) {
-        g = 16384; /* 64x */
-    }
-    return (int32_t)g;
-}
-
-/* the raw straight line, used by the console for reference */
-static int32_t ta_line_q8(int32_t v) {
-    int64_t dev = (int64_t)(v - g_rt.center) * g_rt.slope / 100;
-
-    dev = dev * g_rt.mult / 100;
-
-    int64_t g = TA_Q8 + dev;
 
     if (g < 4) {
         g = 4;
@@ -442,8 +451,10 @@ static void ta_put_fix2(int32_t v) {
 static void ta_print_cfg(void) {
     ta_puts("center=");
     ta_put_fix2(g_rt.center);
-    ta_puts(" slope=");
-    ta_put_int(g_rt.slope);
+    ta_puts(" tslope=");
+    ta_put_int(g_rt.tslope);
+    ta_puts(" cslope=");
+    ta_put_int(g_rt.cslope);
     ta_puts(" mult=");
     ta_put_fix2(g_rt.mult);
     ta_puts(" mousespeed=");
@@ -502,8 +513,10 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "center")) {
         g_rt.center = v;
-    } else if (!strcmp(name, "slope")) {
-        g_rt.slope = v;
+    } else if (!strcmp(name, "tslope")) {
+        g_rt.tslope = v;
+    } else if (!strcmp(name, "cslope")) {
+        g_rt.cslope = v;
     } else if (!strcmp(name, "mult")) {
         g_rt.mult = v;
     } else if (!strcmp(name, "mousespeed")) {
@@ -565,8 +578,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: center slope mult mousespeed maxdelta dpi scroll\r\n");
-                ta_puts("line: gain = 1 + slope*(v-center)*mult ; slope 256 = 1.00x per counts/ms\r\n");
+                ta_puts("names: center tslope cslope mult mousespeed maxdelta dpi scroll\r\n");
+                ta_puts("tslope sets the dead band, cslope sets how hard the zone acts\r\n");
                 
                 
             } else if (!strncmp(line, "set ", 4)) {
@@ -585,7 +598,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "slope")) {
+                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "tslope") || !strcmp(name, "cslope")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -627,7 +640,8 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
     static struct ta_data ta_data_##n;                                                             \
     static int ta_init_##n(const struct device *dev) {                                             \
         ARG_UNUSED(dev);                                                                           \
-        g_defaults.slope = 100;                                                                    \
+        g_defaults.tslope = 200;                                                                   \
+        g_defaults.cslope = 100;                                                                   \
         g_defaults.center = 200;                                                                   \
         g_defaults.mult = 100;                                                                     \
         g_defaults.mousespeed = 100;                                                               \
