@@ -56,6 +56,7 @@ struct ta_rt {
     int32_t dpi;
     int32_t scroll;
     int32_t maxdelta; /* per-report delta cap, keeps the OS shell happy */
+    int32_t sym;      /* gain follower shift: 0 = instant, 1..8 = symmetric lag */
 };
 
 static struct ta_rt g_rt = {
@@ -68,12 +69,16 @@ static struct ta_rt g_rt = {
     .dpi = 1200,
     .scroll = 100,
     .maxdelta = 127,
+    .sym = 2,
 };
 
 static struct ta_rt g_defaults;
 static int64_t g_last_save_ms;
 static bool g_dirty;
 static int32_t g_applied_cpi = -1;
+static int32_t g_cur_gain_q8 = TA_Q8; /* follower state, symmetric up/down */
+static int32_t g_live_v = 0;          /* last speed, 0.01 counts/ms */
+static int32_t g_live_g = 100;        /* last effective gain, 0.01x */
 
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
@@ -379,8 +384,29 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         }
 
         g = ta_gain_q8(v);
+
+        /* symmetric follower: the gain approaches its target at the same
+         * rate upwards and downwards, so a slow-down unwinds exactly as
+         * smoothly as a speed-up built up. sym=0 disables it. */
+        if (g_rt.sym > 0) {
+            int32_t sh = g_rt.sym;
+            if (sh > 8) {
+                sh = 8;
+            }
+            g_cur_gain_q8 += (g - g_cur_gain_q8) >> sh;
+            g = g_cur_gain_q8;
+        } else {
+            g_cur_gain_q8 = g;
+        }
+
         d->last_gain = g;
         d->gain_valid = true;
+
+        g_live_v = v > 100000 ? 100000 : v;
+        g_live_g = (int32_t)((int64_t)g * 100 / TA_Q8);
+        if (g_live_g < 1) {
+            g_live_g = 1;
+        }
     }
 
     if (event->code == INPUT_REL_X) {
@@ -476,6 +502,8 @@ static void ta_print_cfg(void) {
     ta_put_fix2(g_rt.scroll);
     ta_puts(" maxdelta=");
     ta_put_int(g_rt.maxdelta);
+    ta_puts(" sym=");
+    ta_put_int(g_rt.sym);
     ta_puts("\r\n");
 }
 
@@ -538,6 +566,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.scroll = v;
     } else if (!strcmp(name, "maxdelta")) {
         g_rt.maxdelta = v;
+    } else if (!strcmp(name, "sym")) {
+        g_rt.sym = v;
     } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
         g_rt.th[name[1] - '1'] = v;
     } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
@@ -571,6 +601,12 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
 
             if (!strcmp(line, "get")) {
                 ta_print_cfg();
+            } else if (!strcmp(line, "getl")) {
+                ta_puts("live=");
+                ta_put_fix2(g_live_v);
+                ta_puts(",");
+                ta_put_fix2(g_live_g);
+                ta_puts("\r\n");
             } else if (!strcmp(line, "save")) {
                 g_dirty = false;
                 g_last_save_ms = k_uptime_get();
@@ -579,6 +615,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
             } else if (!strcmp(line, "reset")) {
                 g_rt = g_defaults;
                 g_applied_cpi = -1;
+                g_cur_gain_q8 = TA_Q8;
                 ta_write_cpi(g_rt.dpi);
                 g_dirty = false;
                 g_last_save_ms = k_uptime_get();
@@ -589,6 +626,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll maxdelta\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
                 ta_puts("speed unit counts/ms; k is absolute gain (200 = 2.00x)\r\n");
+                ta_puts("getl -> live=<v>,<gain>   sym>0 = symmetric ramp up/down\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -606,7 +644,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 }
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
-                    !strcmp(name, "maxdelta")) {
+                    !strcmp(name, "maxdelta") || !strcmp(name, "sym")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -665,6 +703,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.scroll = 100;                                                                   \
         g_defaults.maxdelta = 127;                                                                \
+        g_defaults.sym = 2;                                                                      \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
