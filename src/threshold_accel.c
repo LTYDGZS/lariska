@@ -406,14 +406,42 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     int32_t v01 = (int32_t)(((uint64_t)mag * 100000u) / dt_us); /* 0.01 counts/ms */
 
     if (g_rt.dmode == 1) {
-        /* ---- dynamic CPI: hard switch, future motion only ---- */
+        /* ---- dynamic CPI: hard switch, software scaling ----
+         * We must NOT touch the sensor from inside this callback: the
+         * processor runs inside the paw3395 driver's own report path, and
+         * an SPI round-trip back into the same driver stalls the pipeline.
+         * Instead the hardware CPI is pinned to cpi[0] and each gear is
+         * reached by scaling the delta by cpi[gear]/cpi[0].
+         * Same visible result, zero risk. */
         int32_t next = ta_gear_for(v01, g_rt.cur_gear);
         if (next != g_rt.cur_gear) {
             g_rt.cur_gear = next;
-            int32_t cpi = g_rt.cpi[next];
-            /* mode B has no software gain; the sensor itself changes */
-            ta_write_cpi(cpi);
-            ta_save_deferred();
+        }
+
+        int32_t base = g_rt.cpi[0];
+        if (base <= 0) {
+            base = 1200;
+        }
+        int32_t g8 = 256;
+        int32_t gcur = g_rt.cur_gear;
+        if (gcur < 0) {
+            gcur = 0;
+        } else if (gcur >= DCP_MAX_GEARS) {
+            gcur = DCP_MAX_GEARS - 1;
+        }
+        int64_t t = (int64_t)g_rt.cpi[gcur] * 256 / base;
+        if (t < 1) {
+            t = 1;
+        }
+        if (t > 65536) {
+            t = 65536;
+        }
+        g8 = (int32_t)t;
+
+        if (event->code == INPUT_REL_X) {
+            event->value = (int16_t)ta_scale(event->value, g8, &d->rem_x);
+        } else {
+            event->value = (int16_t)ta_scale(event->value, g8, &d->rem_y);
         }
         return ZMK_INPUT_PROC_CONTINUE;
     }
@@ -565,7 +593,8 @@ static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "dmode")) {
         g_rt.dmode = v;
         g_applied_cpi = -1;
-        ta_dpi_work_handler(NULL);
+        /* pin hardware CPI once, outside the data path */
+        ta_write_cpi(g_rt.dmode == 1 ? g_rt.cpi[0] : g_rt.dpi);
     } else if (!strcmp(name, "wmouse")) {
         g_rt.wmouse = v;
     } else if (!strcmp(name, "wth1")) {
@@ -595,6 +624,10 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.gears = v;
     } else if (!strcmp(name, "cpi0")) {
         g_rt.cpi[0] = v;
+        if (g_rt.dmode == 1) {
+            g_applied_cpi = -1;
+            ta_write_cpi(v);
+        }
     } else if (!strcmp(name, "cpi1")) {
         g_rt.cpi[1] = v;
     } else if (!strcmp(name, "cpi2")) {
@@ -612,14 +645,13 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "cvmin")) {
         g_rt.cvmin = v;
     } else if (!strcmp(name, "cgear")) {
-        g_rt.cur_gear = v;
         int32_t gg = v;
         if (gg < 0) {
             gg = 0;
         } else if (gg >= DCP_MAX_GEARS) {
             gg = DCP_MAX_GEARS - 1;
         }
-        ta_write_cpi(g_rt.cpi[gg]);
+        g_rt.cur_gear = gg;
     } else {
         return false;
     }
