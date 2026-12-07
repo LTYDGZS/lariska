@@ -53,6 +53,8 @@ struct ta_rt {
     int32_t waccel;   /* 额外倍率 % */
     int32_t alpha;    /* 速度 EMA 平滑：0=不平滑，1..8 */
     int32_t look;     /* 前瞻系数 k，百分比 0..200 */
+    int32_t g1;       /* 阈值1~阈值2 区间自定义倍率 %，0=沿用曲线 */
+    int32_t g2;       /* 超过阈值2 自定义倍率 %，0=沿用曲线 */
 };
 
 static struct ta_rt g_rt = {
@@ -65,6 +67,8 @@ static struct ta_rt g_rt = {
     .waccel = 100,
     .alpha = 0,
     .look = 0,
+    .g1 = 0,
+    .g2 = 0,
 };
 
 static struct ta_rt g_defaults;
@@ -100,9 +104,8 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.wmouse < 0 || g_rt.wmouse > 2 || g_rt.alpha < 0 || g_rt.alpha > 8 ||
-            g_rt.look < 0 || g_rt.look > 200 || g_rt.waccel < 1 || g_rt.speed < 1 ||
-            g_rt.dpi < 50 || g_rt.dpi > 26000) {
+        /* 只拦明显未初始化/损坏的数据，其余数值不做限制 */
+        if (g_rt.speed <= 0 || g_rt.scroll <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000) {
             g_rt = g_defaults;
         }
         return 0;
@@ -207,14 +210,25 @@ static int32_t ta_total_gain_q8(int32_t v10) {
     int32_t g = TA_ONE_Q8;
 
     if (g_rt.wmouse != 0 && v10 >= g_rt.wth1) {
-        g = ta_ballistics_q8(v10);
-        if (g_rt.wmouse >= 2 && g_rt.wth2 > 0 && v10 >= g_rt.wth2) {
-            g *= 2;
+        /* 分区自定义倍率：设了就用，没设(0)就沿用 Windows 曲线 */
+        if (g_rt.wth2 > 0 && v10 >= g_rt.wth2 && g_rt.g2 > 0) {
+            g = g_rt.g2 * TA_ONE_Q8 / 100;
+        } else if (g_rt.wth2 > 0 && v10 < g_rt.wth2 && g_rt.g1 > 0) {
+            g = g_rt.g1 * TA_ONE_Q8 / 100;
+        } else {
+            g = ta_ballistics_q8(v10);
+            if (g_rt.wmouse >= 2 && g_rt.wth2 > 0 && v10 >= g_rt.wth2) {
+                g *= 2;
+            }
         }
     }
 
     g = (int32_t)(((int64_t)g * g_rt.waccel) / 100);
     g = (int32_t)(((int64_t)g * g_rt.speed) / 100);
+
+    if (g < 1) {
+        g = 1;
+    }
     return g;
 }
 
@@ -411,6 +425,10 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.alpha);
     ta_puts(" look=");
     ta_put_int(g_rt.look);
+    ta_puts(" g1=");
+    ta_put_int(g_rt.g1);
+    ta_puts(" g2=");
+    ta_put_int(g_rt.g2);
     ta_puts(" speed=");
     ta_put_int(g_rt.speed);
     ta_puts(" scroll=");
@@ -422,23 +440,27 @@ static void ta_print_cfg(void) {
 
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "wmouse")) {
-        g_rt.wmouse = CLAMP(v, 0, 2);
+        g_rt.wmouse = v;
     } else if (!strcmp(name, "wth1")) {
-        g_rt.wth1 = CLAMP(v, 0, 100000);
+        g_rt.wth1 = v;
     } else if (!strcmp(name, "wth2")) {
-        g_rt.wth2 = CLAMP(v, 0, 100000);
+        g_rt.wth2 = v;
     } else if (!strcmp(name, "waccel")) {
-        g_rt.waccel = CLAMP(v, 1, 2000);
+        g_rt.waccel = v;
     } else if (!strcmp(name, "alpha")) {
-        g_rt.alpha = CLAMP(v, 0, 8);
+        g_rt.alpha = v;
     } else if (!strcmp(name, "look")) {
-        g_rt.look = CLAMP(v, 0, 200);
+        g_rt.look = v;
+    } else if (!strcmp(name, "g1")) {
+        g_rt.g1 = v;
+    } else if (!strcmp(name, "g2")) {
+        g_rt.g2 = v;
     } else if (!strcmp(name, "speed")) {
-        g_rt.speed = CLAMP(v, 1, 2000);
+        g_rt.speed = v;
     } else if (!strcmp(name, "scroll")) {
-        g_rt.scroll = CLAMP(v, 1, 2000);
+        g_rt.scroll = v;
     } else if (!strcmp(name, "dpi")) {
-        g_rt.dpi = CLAMP(v, 50, 26000);
+        g_rt.dpi = v;
         ta_apply_dpi();
     } else {
         return false;
@@ -480,11 +502,13 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_print_cfg();
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: wmouse wth1 wth2 waccel alpha look speed scroll dpi\r\n");
+                ta_puts("names: wmouse wth1 wth2 waccel alpha look g1 g2 speed scroll dpi\r\n");
                 ta_puts("v unit: counts/10ms  (1 counts/10ms = 100 counts/s)\r\n");
                 ta_puts("wmouse: 0=off 1=on 2=on+double above wth2\r\n");
                 ta_puts("alpha: 0=no smoothing, 1..8 EMA shift (lag = 2^alpha packets)\r\n");
                 ta_puts("look: 0..200%, v_used = v + look*(v-v_prev)/100\r\n");
+                ta_puts("g1: gain %% in [wth1,wth2), 0=use curve\r\n");
+                ta_puts("g2: gain %% in [wth2,+inf), 0=use curve\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -498,8 +522,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
 
                 if (ta_set(name, v)) {
                     ta_save_deferred();
+                    /* 只回一个短 ok，避免连续 set 时把 CDC 发送缓冲塞满 */
                     ta_puts("ok\r\n");
-                    ta_print_cfg();
                 } else {
                     ta_puts("err: unknown name\r\n");
                 }
@@ -520,7 +544,7 @@ static int ta_cmd_start(void) {
         return 0;
     }
     k_thread_create(&ta_cmd_thread_data, ta_cmd_stack, K_THREAD_STACK_SIZEOF(ta_cmd_stack),
-                    ta_cmd_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(10), 0, K_NO_WAIT);
+                    ta_cmd_thread, NULL, NULL, NULL, K_PRIO_PREEMPT(12), 0, K_NO_WAIT);
     return 0;
 }
 
@@ -544,6 +568,8 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.waccel = 100;                                                                   \
         g_defaults.alpha = 0;                                                                      \
         g_defaults.look = 0;                                                                       \
+        g_defaults.g1 = 0;                                                                         \
+        g_defaults.g2 = 0;                                                                         \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
