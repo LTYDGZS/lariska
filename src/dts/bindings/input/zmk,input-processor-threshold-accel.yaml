@@ -1,0 +1,66 @@
+description: |
+  ZMK input processor: threshold gain + optional global acceleration curve.
+
+  Speed is split into three stages:
+    v <  t1        -> 1.0x
+    t1 <= v < t2   -> k1 %
+    v >= t2        -> k1 % * k2 %
+
+  Speed unit is counts/second (at 1200 DPI, 1 cm/s is about 472 counts/s).
+
+compatible: "zmk,input-processor-threshold-accel"
+
+properties:
+  "#input-processor-cells":
+    type: int
+    required: true
+    const: 0
+
+  # ZMK 的 input_listener.c 会对每个处理器读取这个属性，必须声明
+  track-remainders:
+    type: boolean
+
+  t1:
+    type: int
+    default: 2000
+    description: 第一段阈值（counts/秒），低于此速度保持 1.0x
+
+  t2:
+    type: int
+    default: 10000
+    description: 第二段阈值（counts/秒），高于此速度使用 k1*k2
+
+  k1:
+    type: int
+    default: 200
+    description: 第一段增益，百分比（200 = 2.0x）
+
+  k2:
+    type: int
+    default: 400
+    description: 第二段阶乘倍率，百分比
+
+  accel-gmin:
+    type: int
+    default: 100
+    description: 全局加速度在低速端的增益（百分比）
+
+  accel-gmax:
+    type: int
+    default: 100
+    description: 全局加速度在高速端的增益（百分比）
+
+  accel-vmin:
+    type: int
+    default: 0
+    description: 全局加速度起始速度（counts/秒）
+
+  accel-vmax:
+    type: int
+    default: 6000
+    description: 全局加速度达到最大增益的速度（counts/秒）
+
+  smoothing:
+    type: int
+    default: 3
+    description: 速度低通滤波移位，0 = 不滤波，越大越稳但越迟钝

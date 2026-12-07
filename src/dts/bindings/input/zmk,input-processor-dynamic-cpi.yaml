@@ -1,0 +1,52 @@
+description: |
+  Dynamic CPI (gear) switching input processor.
+
+  Switches the sensor CPI in up to 4 gears based on instantaneous
+  displacement speed (hardware-timestamped dt, no smoothing), with a
+  narrow hysteresis band between upshift and downshift thresholds.
+
+compatible: "zmk,input-processor-dynamic-cpi"
+
+properties:
+  "#input-processor-cells":
+    type: int
+    required: true
+    const: 0
+
+  track-remainders:
+    type: boolean
+
+  # 档位 CPI（升序），最多 4 档
+  cpi0:
+    type: int
+    default: 800
+  cpi1:
+    type: int
+    default: 1200
+  cpi2:
+    type: int
+    default: 1600
+  cpi3:
+    type: int
+    default: 2000
+
+  # 升档阈值，单位 0.01 counts/ms
+  dup1:
+    type: int
+    default: 200
+  dup2:
+    type: int
+    default: 600
+  dup3:
+    type: int
+    default: 1200
+
+  # 回差宽度，单位 0.01 counts/ms
+  chyst:
+    type: int
+    default: 50
+
+  # 低速门限，单位 0.01 counts/ms
+  cvmin:
+    type: int
+    default: 30
