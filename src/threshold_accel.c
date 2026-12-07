@@ -55,6 +55,7 @@ struct ta_rt {
     int32_t ramp;
     int32_t dpi;
     int32_t scroll;
+    int32_t maxdelta; /* per-report delta cap, keeps the OS shell happy */
 };
 
 static struct ta_rt g_rt = {
@@ -66,6 +67,7 @@ static struct ta_rt g_rt = {
     .ramp = 1,
     .dpi = 1200,
     .scroll = 100,
+    .maxdelta = 127,
 };
 
 static struct ta_rt g_defaults;
@@ -275,6 +277,15 @@ struct ta_data {
 };
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
+    int32_t lim = g_rt.maxdelta;
+
+    if (lim < 1) {
+        lim = 127;
+    }
+    if (lim > 32767) {
+        lim = 32767;
+    }
+
     if (val > 1024) {
         val = 1024;
     } else if (val < -1024) {
@@ -285,11 +296,18 @@ static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
     int32_t out = (int32_t)(num / TA_Q8);
     *rem = (int32_t)(num - (int64_t)out * TA_Q8);
 
-    if (out > 32767) {
-        out = 32767;
-    } else if (out < -32767) {
-        out = -32767;
+    /* Cap the per-report delta. A real mouse never reports more than ~127
+     * counts per packet; letting an amplified 6x move push huge deltas
+     * floods the OS and can make the shell (Explorer) stutter or drop
+     * input. Excess is kept in the remainder so motion is not lost. */
+    if (out > lim) {
+        *rem += (int32_t)(((int64_t)(out - lim)) * TA_Q8);
+        out = lim;
+    } else if (out < -lim) {
+        *rem += (int32_t)(((int64_t)(out + lim)) * TA_Q8);
+        out = -lim;
     }
+
     return out;
 }
 
@@ -456,6 +474,8 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.dpi);
     ta_puts(" scroll=");
     ta_put_fix2(g_rt.scroll);
+    ta_puts(" maxdelta=");
+    ta_put_int(g_rt.maxdelta);
     ta_puts("\r\n");
 }
 
@@ -516,6 +536,8 @@ static bool ta_set(const char *name, int32_t v) {
         ta_write_cpi(v);
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
+    } else if (!strcmp(name, "maxdelta")) {
+        g_rt.maxdelta = v;
     } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
         g_rt.th[name[1] - '1'] = v;
     } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
@@ -536,7 +558,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
         uint8_t ch;
 
         if (uart_poll_in(ta_uart, &ch) != 0) {
-            k_msleep(5);
+            k_msleep(20);
             continue;
         }
 
@@ -564,7 +586,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll\r\n");
+                ta_puts("names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll maxdelta\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
                 ta_puts("speed unit counts/ms; k is absolute gain (200 = 2.00x)\r\n");
             } else if (!strncmp(line, "set ", 4)) {
@@ -583,7 +605,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage")) {
+                if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
+                    !strcmp(name, "maxdelta")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -641,6 +664,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.ramp = 1;                                                                       \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.scroll = 100;                                                                   \
+        g_defaults.maxdelta = 127;                                                                \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
