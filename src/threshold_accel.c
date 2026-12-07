@@ -46,9 +46,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TA_Q8 256
 
 struct ta_rt {
-    int32_t pivot;      /* speed where gain == 1.00, 0.01 counts/ms */
-    int32_t ratio;      /* fast end at pivot*ratio, slow end at pivot/ratio */
-    int32_t maxg;       /* gain at the fast end; slow end is 1/maxg */
+    int32_t slope;      /* gain change per 1 counts/ms, Q8 (256 = +1.00x/ms) */
+    int32_t center;     /* speed where the threshold line crosses gain 1.00 */
+    int32_t mult;       /* unified multiplier on the deviation, 100 = 1.00x */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
     int32_t dpi;
@@ -56,9 +56,9 @@ struct ta_rt {
 };
 
 static struct ta_rt g_rt = {
-    .pivot = 200,   /* 2.00 counts/ms */
-    .ratio = 800,   /* 8.00x each side */
-    .maxg = 300,    /* x3.00 fast end, x0.33 slow end */
+    .slope = 100,   /* ~21.8 deg, 0.39x per counts/ms */
+    .center = 200,  /* 2.00 counts/ms */
+    .mult = 100,
     .mousespeed = 100,
     .maxdelta = 127,
     .dpi = 1200,
@@ -117,7 +117,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.pivot <= 0 || g_rt.ratio <= 0 || g_rt.maxg <= 0 ||
+        if (g_rt.center <= 0 || g_rt.slope <= 0 || g_rt.mult <= 0 ||
             g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
             g_rt.scroll <= 0) {
             g_rt = g_defaults;
@@ -188,59 +188,33 @@ static uint32_t ta_isqrt(uint32_t v) {
 
 /* v = 0.01 counts/ms -> Q8 gain
  *
- * Symmetric curve around pivot (gain 1.00):
- *   v <= pivot/ratio       -> 1/maxg      (red, slower than 1:1)
- *   pivot/ratio .. pivot   -> 1/maxg .. 1.00
- *   pivot .. pivot*ratio   -> 1.00 .. maxg
- *   v >= pivot*ratio       -> maxg        (green, faster)
+ * One threshold line:  gain = 1 + slope * (v - center) * mult
+ *
+ *   below center -> gain < 1 (deceleration side)
+ *   at center    -> gain = 1
+ *   above center -> gain > 1 (acceleration side)
+ *
+ * slope is expressed in Q8 gain per 1.00 counts/ms, so 256 means
+ * +1.00x per counts/ms (a 45 degree line in the usual chart units).
  */
 static int32_t ta_gain_q8(int32_t v) {
-    int32_t pivot = g_rt.pivot;
-    int32_t ratio = g_rt.ratio;
-    int64_t top = (int64_t)g_rt.maxg * TA_Q8 / 100;
-    int64_t bot;
+    int32_t center = g_rt.center;
+    int32_t slope = g_rt.slope;
+    int32_t mult = g_rt.mult;
 
-    if (g_rt.maxg < 1) {
-        top = TA_Q8;
-    }
-    if (top < 1) {
-        top = 1;
-    }
-    bot = (int64_t)TA_Q8 * TA_Q8 / top; /* 1/maxg in Q8 */
-    if (bot < 1) {
-        bot = 1;
-    }
+    /* deviation in Q8: (v - center) is in 0.01 counts/ms */
+    int64_t dev = (int64_t)(v - center) * slope / 100;
+    dev = dev * mult / 100;
 
-    if (pivot < 1) {
-        pivot = 1;
-    }
-    if (ratio < 101) {
-        ratio = 101;
-    }
+    int64_t g = TA_Q8 + dev;
 
-    int32_t v_lo = pivot * 100 / ratio;
-    int32_t v_hi = (int32_t)(((int64_t)pivot * ratio) / 100);
-    if (v_lo < 1) {
-        v_lo = 1;
+    if (g < 4) {
+        g = 4; /* 0.016x floor, keeps motion alive */
     }
-    if (v_hi <= pivot) {
-        v_hi = pivot + 1;
+    if (g > 16384) {
+        g = 16384; /* 64x */
     }
-
-    if (v <= v_lo) {
-        return (int32_t)bot;
-    }
-    if (v >= v_hi) {
-        return (int32_t)top;
-    }
-
-    if (v < pivot) {
-        int64_t t = (int64_t)(v - v_lo) * TA_Q8 / (pivot - v_lo);
-        return (int32_t)(bot + (TA_Q8 - bot) * t / TA_Q8);
-    } else {
-        int64_t t = (int64_t)(v - pivot) * TA_Q8 / (v_hi - pivot);
-        return (int32_t)(TA_Q8 + (top - TA_Q8) * t / TA_Q8);
-    }
+    return (int32_t)g;
 }
 
 /* ------------------------------------------------------------------ */
@@ -444,12 +418,12 @@ static void ta_put_fix2(int32_t v) {
 }
 
 static void ta_print_cfg(void) {
-    ta_puts("pivot=");
-    ta_put_fix2(g_rt.pivot);
-    ta_puts(" ratio=");
-    ta_put_fix2(g_rt.ratio);
-    ta_puts(" maxg=");
-    ta_put_fix2(g_rt.maxg);
+    ta_puts("center=");
+    ta_put_fix2(g_rt.center);
+    ta_puts(" slope=");
+    ta_put_fix2(g_rt.slope);
+    ta_puts(" mult=");
+    ta_put_fix2(g_rt.mult);
     ta_puts(" mousespeed=");
     ta_put_fix2(g_rt.mousespeed);
     ta_puts(" maxdelta=");
@@ -504,12 +478,12 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
 }
 
 static bool ta_set(const char *name, int32_t v) {
-    if (!strcmp(name, "pivot")) {
-        g_rt.pivot = v;
-    } else if (!strcmp(name, "ratio")) {
-        g_rt.ratio = v;
-    } else if (!strcmp(name, "maxg")) {
-        g_rt.maxg = v;
+    if (!strcmp(name, "center")) {
+        g_rt.center = v;
+    } else if (!strcmp(name, "slope")) {
+        g_rt.slope = v;
+    } else if (!strcmp(name, "mult")) {
+        g_rt.mult = v;
     } else if (!strcmp(name, "mousespeed")) {
         g_rt.mousespeed = v;
     } else if (!strcmp(name, "maxdelta")) {
@@ -569,8 +543,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: pivot ratio maxg mousespeed maxdelta dpi scroll\r\n");
-                ta_puts("symmetric: pivot/ratio -> 1/maxg ; pivot -> 1.00 ; pivot*ratio -> maxg\r\n");
+                ta_puts("names: center slope mult mousespeed maxdelta dpi scroll\r\n");
+                ta_puts("line: gain = 1 + slope*(v-center)*mult ; slope 256 = 1.00x per counts/ms\r\n");
                 
                 
             } else if (!strncmp(line, "set ", 4)) {
@@ -631,9 +605,9 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
     static struct ta_data ta_data_##n;                                                             \
     static int ta_init_##n(const struct device *dev) {                                             \
         ARG_UNUSED(dev);                                                                           \
-        g_defaults.pivot = 200;                                                                    \
-        g_defaults.ratio = 800;                                                                    \
-        g_defaults.maxg = 300;                                                                     \
+        g_defaults.slope = 100;                                                                    \
+        g_defaults.center = 200;                                                                   \
+        g_defaults.mult = 100;                                                                     \
         g_defaults.mousespeed = 100;                                                               \
         g_defaults.maxdelta = 127;                                                                 \
         g_defaults.dpi = 1200;                                                                     \
