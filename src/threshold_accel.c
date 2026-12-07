@@ -58,7 +58,8 @@ struct ta_rt {
     int32_t mousespeed; /* 100 = 1.00x */
     int32_t mouseaccel; /* 100 = 1.00x */
     int32_t nstage;     /* 1..3 */
-    int32_t th[TA_MAX_ST];
+    int32_t dz;         /* dead zone: below it speed is pure 1:1 */
+    int32_t o[TA_MAX_ST]; /* offsets, measured after the dead zone */
     int32_t kg[TA_MAX_ST];
     int32_t ramp;
     int32_t softup;   /* rising smoothing: 0 = instant */
@@ -73,8 +74,9 @@ static struct ta_rt g_rt = {
     .mousespeed = 100,
     .mouseaccel = 100,
     .nstage = 3,
-    .th = {50, 400, 1200},   /* 0.5 / 4.0 / 12.0 counts/ms */
-    .kg = {200, 250, 400},   /* x2.00 x2.50 x4.00 */
+    .dz = 20,                  /* 0.20 counts/ms dead zone */
+    .o = {30, 380, 1180},      /* offsets after the dead zone */
+    .kg = {200, 250, 400},     /* x2.00 x2.50 x4.00 */
     .ramp = 1,
     .softup = 2,
     .softdown = 1,           /* quicker release: less glide */
@@ -207,7 +209,7 @@ static uint32_t ta_isqrt(uint32_t v) {
 /* stage gain (no global multipliers here)                             */
 /* ------------------------------------------------------------------ */
 
-static int ta_stage_of(int32_t v) {
+static int ta_stage_of(int32_t ve) {
     int n = g_rt.nstage;
     int i = 0;
 
@@ -217,13 +219,13 @@ static int ta_stage_of(int32_t v) {
         n = TA_MAX_ST;
     }
 
-    while (i < n && v >= g_rt.th[i]) {
+    while (i < n && ve >= g_rt.o[i]) {
         i++;
     }
     return i;
 }
 
-static int32_t ta_stage_gain_q8(int32_t v) {
+static int32_t ta_stage_gain_q8(int32_t ve) {
     int n = g_rt.nstage;
     int st;
     int64_t g;
@@ -234,24 +236,28 @@ static int32_t ta_stage_gain_q8(int32_t v) {
         n = TA_MAX_ST;
     }
 
-    st = ta_stage_of(v);
+    if (ve < 0) {
+        ve = 0;
+    }
+
+    st = ta_stage_of(ve);
 
     if (g_rt.ramp == 0) {
         g = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
     } else {
-        int32_t x0 = (st == 0) ? 0 : g_rt.th[st - 1];
+        int32_t x0 = (st == 0) ? 0 : g_rt.o[st - 1];
         int64_t g0 = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
 
         if (st >= n) {
             g = g0;
         } else {
-            int32_t x1 = g_rt.th[st];
+            int32_t x1 = g_rt.o[st];
             int64_t g1 = (int64_t)g_rt.kg[st] * TA_Q8 / 100;
 
             if (x1 <= x0) {
                 g = g1;
             } else {
-                int64_t t = (int64_t)(v - x0) * TA_Q8 / (x1 - x0);
+                int64_t t = (int64_t)(ve - x0) * TA_Q8 / (x1 - x0);
                 if (t < 0) {
                     t = 0;
                 } else if (t > TA_Q8) {
@@ -383,7 +389,13 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             v = 0;
         }
 
-        int32_t target = ta_stage_gain_q8(v);
+        /* dead zone: below dz nothing is accelerated at all */
+        int32_t ve = v - g_rt.dz;
+        if (ve < 0) {
+            ve = 0;
+        }
+
+        int32_t target = (v < g_rt.dz) ? TA_Q8 : ta_stage_gain_q8(ve);
 
         if (g_rt.filter == 0) {
             /* low-pass: gain follows its target, both directions */
@@ -512,11 +524,13 @@ static void ta_put_fix2(int32_t v) {
 static void ta_print_cfg(void) {
     ta_puts("nstage=");
     ta_put_int(g_rt.nstage);
+    ta_puts(" dz=");
+    ta_put_fix2(g_rt.dz);
     for (int i = 0; i < TA_MAX_ST; i++) {
-        ta_puts(" t");
+        ta_puts(" o");
         ta_put_int(i + 1);
         ta_puts("=");
-        ta_put_fix2(g_rt.th[i]);
+        ta_put_fix2(g_rt.o[i]);
         ta_puts(" k");
         ta_put_int(i + 1);
         ta_puts("=");
@@ -592,6 +606,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.mouseaccel = v;
     } else if (!strcmp(name, "nstage")) {
         g_rt.nstage = v;
+    } else if (!strcmp(name, "dz")) {
+        g_rt.dz = v;
     } else if (!strcmp(name, "ramp")) {
         g_rt.ramp = v;
     } else if (!strcmp(name, "softup")) {
@@ -610,8 +626,8 @@ static bool ta_set(const char *name, int32_t v) {
         ta_write_cpi(v);
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
-    } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '3' && name[2] == '\0') {
-        g_rt.th[name[1] - '1'] = v;
+    } else if (name[0] == 'o' && name[1] >= '1' && name[1] <= '3' && name[2] == '\0') {
+        g_rt.o[name[1] - '1'] = v;
     } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '3' && name[2] == '\0') {
         g_rt.kg[name[1] - '1'] = v;
     } else {
@@ -667,7 +683,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: t1..t3 k1..k3 nstage ramp softup softdown\r\n");
+                ta_puts("names: dz o1..o3 k1..k3 nstage ramp softup softdown\r\n");
                 ta_puts("       mousespeed mouseaccel maxdelta dpi scroll\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
                 ta_puts("softup/softdown: 0 = instant, higher = softer (slower)\r\n");
@@ -689,7 +705,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 }
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
-                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") ||
+                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") || !strcmp(name, "dz") ||
                     !strcmp(name, "softup") || !strcmp(name, "softdown") || !strcmp(name, "filter")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
@@ -735,9 +751,10 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.mousespeed = 100;                                                               \
         g_defaults.mouseaccel = 100;                                                               \
         g_defaults.nstage = 3;                                                                     \
-        g_defaults.th[0] = 50;                                                                     \
-        g_defaults.th[1] = 400;                                                                    \
-        g_defaults.th[2] = 1200;                                                                   \
+        g_defaults.dz = 20;                                                                        \
+        g_defaults.o[0] = 30;                                                                      \
+        g_defaults.o[1] = 380;                                                                     \
+        g_defaults.o[2] = 1180;                                                                    \
         g_defaults.kg[0] = 200;                                                                    \
         g_defaults.kg[1] = 250;                                                                    \
         g_defaults.kg[2] = 400;                                                                    \
