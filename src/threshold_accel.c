@@ -1,27 +1,30 @@
 /*
- * Mouse input processor -- instantaneous-speed dual-threshold scaling
+ * Mouse input processor -- 5-stage cascading speed thresholds
  *
  * Speed per packet from a hardware cycle-counter timestamp:
  *   v = sqrt(dx^2 + dy^2) / dt      [unit: 0.01 counts/ms]
  *
- * Stage gains:
- *   v <  th1            -> x1.00
- *   th1 <= v < th2      -> x k1
- *   v >= th2            -> x k1 * k2
- *   final = stage * mouseaccel * mousespeed
+ * Up to 5 stages, each with its own threshold and its own absolute gain:
  *
- * ramp = 0 : hard steps (instant switch)
- * ramp = 1 : continuous ramp (default)
- *            th1..th2 interpolates 1.00 -> k1,
- *            th2..th2+span interpolates k1 -> k1*k2,
- *            so the acceleration builds up while you keep moving and is
- *            actually felt, instead of being an invisible discrete jump.
+ *   v <  th1            -> x1.00            (always 1:1 below the first)
+ *   th1 <= v < th2      -> k1
+ *   th2 <= v < th3      -> k2
+ *   th3 <= v < th4      -> k3
+ *   th4 <= v < th5      -> k4
+ *   v >= th5            -> k5
+ *
+ *   final = stage_gain * mouseaccel * mousespeed
+ *
+ * ramp = 0 : hard steps
+ * ramp = 1 : linear interpolation between consecutive stage points, so the
+ *            acceleration builds up while moving and is actually felt.
+ *
+ * X and Y of one poll cycle share one dt and one gain, otherwise the second
+ * axis would get a hugely overestimated speed and run faster than the first.
  *
  * All tunables are hundredths fixed point; the console accepts decimals.
- * No upper limit.
- *
- * Persistence: flash writes stall the CPU and can drop USB HID reports,
- * so saves are deferred 8s and rate-limited to one per 15s.
+ * Persistence: saves are deferred 8s and limited to one per 15s because a
+ * flash write stalls the CPU and can drop USB HID reports.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -40,27 +43,26 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
-#define TA_Q8 256 /* 256 = 1.00x */
+#define TA_Q8 256
+#define TA_MAX_ST 5
 
 struct ta_rt {
     int32_t mousespeed; /* 100 = 1.00x */
     int32_t mouseaccel; /* 100 = 1.00x */
-    int32_t th1;        /* 0.01 counts/ms */
-    int32_t th2;        /* 0.01 counts/ms */
-    int32_t k1;         /* stage-1 gain, 100 = 1.00x (200 -> 2.00x) */
-    int32_t k2;         /* stage-2 extra, 100 = 1.00x on top of k1 */
-    int32_t ramp;       /* 0 = hard steps, 1 = continuous ramp */
-    int32_t dpi;        /* sensor CPI */
-    int32_t scroll;     /* wheel, 100 = 1.00x */
+    int32_t nstage;     /* active stages 1..5 */
+    int32_t th[TA_MAX_ST];
+    int32_t kg[TA_MAX_ST];
+    int32_t ramp;
+    int32_t dpi;
+    int32_t scroll;
 };
 
 static struct ta_rt g_rt = {
     .mousespeed = 100,
     .mouseaccel = 100,
-    .th1 = 100,
-    .th2 = 500,
-    .k1 = 200,
-    .k2 = 200,
+    .nstage = 5,
+    .th = {50, 200, 600, 1400, 3000},  /* 0.5 / 2 / 6 / 14 / 30 counts/ms */
+    .kg = {100, 200, 200, 400, 600},   /* x1.00 x2.00 x2.00 x4.00 x6.00 */
     .ramp = 1,
     .dpi = 1200,
     .scroll = 100,
@@ -71,7 +73,6 @@ static int64_t g_last_save_ms;
 static bool g_dirty;
 static int32_t g_applied_cpi = -1;
 
-/* referenced by btn_remap.c; keymap uses &mkp so unused at runtime */
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
 /* ------------------------------------------------------------------ */
@@ -117,8 +118,8 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.dpi <= 0 || g_rt.dpi > 40000 || g_rt.scroll <= 0 ||
-            g_rt.mousespeed <= 0 || g_rt.mouseaccel <= 0) {
+        if (g_rt.nstage < 1 || g_rt.nstage > TA_MAX_ST || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
+            g_rt.scroll <= 0 || g_rt.mousespeed <= 0 || g_rt.mouseaccel <= 0) {
             g_rt = g_defaults;
         }
         g_applied_cpi = -1;
@@ -182,46 +183,67 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* gain                                                                */
+/* 5-stage gain                                                        */
 /* ------------------------------------------------------------------ */
 
-static int32_t ta_gain_q8(int32_t v) {
-    if (g_rt.th1 < 0) {
-        g_rt.th1 = 0;
-    }
-    if (g_rt.th2 < g_rt.th1) {
-        g_rt.th2 = g_rt.th1;
+/* stage index for speed v: 0 = below th[0], i = between th[i-1] and th[i] */
+static int ta_stage_of(int32_t v) {
+    int n = g_rt.nstage;
+    int i = 0;
+
+    if (n < 1) {
+        n = 1;
+    } else if (n > TA_MAX_ST) {
+        n = TA_MAX_ST;
     }
 
-    int64_t lo = TA_Q8;
-    int64_t mid = (int64_t)g_rt.k1 * TA_Q8 / 100;
-    int64_t hi = mid * g_rt.k2 / 100;
+    while (i < n && v >= g_rt.th[i]) {
+        i++;
+    }
+    /* i == 0 -> below first threshold; i >= 1 -> stage i (gain kg[i-1]) */
+    if (i > n) {
+        i = n;
+    }
+    return i;
+}
+
+static int32_t ta_gain_q8(int32_t v) {
+    int n = g_rt.nstage;
+    int st;
     int64_t g;
 
+    if (n < 1) {
+        n = 1;
+    } else if (n > TA_MAX_ST) {
+        n = TA_MAX_ST;
+    }
+
+    st = ta_stage_of(v); /* 0..n : how many thresholds have been passed */
+
     if (g_rt.ramp == 0) {
-        g = lo;
-        if (v >= g_rt.th1) {
-            g = mid;
-        }
-        if (g_rt.th2 > g_rt.th1 && v >= g_rt.th2) {
-            g = hi;
-        }
+        g = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
     } else {
-        int32_t span = g_rt.th2 - g_rt.th1;
-        if (span < 1) {
-            span = 1;
-        }
-        if (v <= g_rt.th1) {
-            g = lo;
-        } else if (v < g_rt.th2) {
-            int64_t t = (int64_t)(v - g_rt.th1) * TA_Q8 / span;
-            g = lo + (mid - lo) * t / TA_Q8;
+        /* control points: P0=(0,1.00) ; Pi=(th[i-1], kg[i-1]) */
+        int32_t x0 = (st == 0) ? 0 : g_rt.th[st - 1];
+        int64_t g0 = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
+
+        if (st >= n) {
+            g = g0; /* top stage holds its gain */
         } else {
-            int64_t t = (int64_t)(v - g_rt.th2) * TA_Q8 / span;
-            if (t > TA_Q8) {
-                t = TA_Q8;
+            int32_t x1 = g_rt.th[st];
+            int64_t g1 = (int64_t)g_rt.kg[st] * TA_Q8 / 100;
+
+            if (x1 <= x0) {
+                g = g1;
+            } else {
+                int64_t t = (int64_t)(v - x0) * TA_Q8 / (x1 - x0);
+                if (t < 0) {
+                    t = 0;
+                } else if (t > TA_Q8) {
+                    t = TA_Q8;
+                }
+                g = g0 + (g1 - g0) * t / TA_Q8;
             }
-            g = mid + (hi - mid) * t / TA_Q8;
         }
     }
 
@@ -248,6 +270,8 @@ struct ta_data {
     int32_t last_x;
     int32_t last_y;
     uint32_t last_cyc;
+    int32_t last_gain;
+    bool gain_valid;
 };
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
@@ -306,29 +330,40 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
     uint32_t now = k_cycle_get_32();
     uint32_t delta = now - d->last_cyc;
-    d->last_cyc = now;
-
     uint32_t dt_us = k_cyc_to_us_floor32(delta);
-    if (dt_us < 200) {
-        dt_us = 200;
-    } else if (dt_us > 100000) {
-        dt_us = 1000;
+
+    int32_t g;
+
+    /* one poll cycle: both axes share dt and gain, otherwise Y would see a
+     * near-zero dt and get a much larger gain than X */
+    if (dt_us < 250 && d->gain_valid) {
+        g = d->last_gain;
+    } else {
+        d->last_cyc = now;
+
+        if (dt_us < 200) {
+            dt_us = 200;
+        } else if (dt_us > 100000) {
+            dt_us = 1000;
+        }
+
+        int32_t a = d->last_x;
+        int32_t b = d->last_y;
+        uint32_t mag = ta_isqrt((uint32_t)(a * a) + (uint32_t)(b * b));
+
+        if (mag == 0) {
+            return ZMK_INPUT_PROC_CONTINUE;
+        }
+
+        int32_t v = (int32_t)(((uint64_t)mag * 100000u) / dt_us);
+        if (v < 0) {
+            v = 0;
+        }
+
+        g = ta_gain_q8(v);
+        d->last_gain = g;
+        d->gain_valid = true;
     }
-
-    int32_t a = d->last_x;
-    int32_t b = d->last_y;
-    uint32_t mag = ta_isqrt((uint32_t)(a * a) + (uint32_t)(b * b));
-
-    if (mag == 0) {
-        return ZMK_INPUT_PROC_CONTINUE;
-    }
-
-    int32_t v = (int32_t)(((uint64_t)mag * 100000u) / dt_us);
-    if (v < 0) {
-        v = 0;
-    }
-
-    int32_t g = ta_gain_q8(v);
 
     if (event->code == INPUT_REL_X) {
         event->value = (int16_t)ta_scale(event->value, g, &d->rem_x);
@@ -399,20 +434,24 @@ static void ta_put_fix2(int32_t v) {
 }
 
 static void ta_print_cfg(void) {
-    ta_puts("mousespeed=");
+    ta_puts("nstage=");
+    ta_put_int(g_rt.nstage);
+    for (int i = 0; i < TA_MAX_ST; i++) {
+        ta_puts(" t");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.th[i]);
+        ta_puts(" k");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.kg[i]);
+    }
+    ta_puts(" ramp=");
+    ta_put_int(g_rt.ramp);
+    ta_puts(" mousespeed=");
     ta_put_fix2(g_rt.mousespeed);
     ta_puts(" mouseaccel=");
     ta_put_fix2(g_rt.mouseaccel);
-    ta_puts(" th1=");
-    ta_put_fix2(g_rt.th1);
-    ta_puts(" th2=");
-    ta_put_fix2(g_rt.th2);
-    ta_puts(" k1=");
-    ta_put_fix2(g_rt.k1);
-    ta_puts(" k2=");
-    ta_put_fix2(g_rt.k2);
-    ta_puts(" ramp=");
-    ta_put_int(g_rt.ramp);
     ta_puts(" dpi=");
     ta_put_int(g_rt.dpi);
     ta_puts(" scroll=");
@@ -462,19 +501,14 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
     return true;
 }
 
+/* names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll */
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "mousespeed")) {
         g_rt.mousespeed = v;
     } else if (!strcmp(name, "mouseaccel")) {
         g_rt.mouseaccel = v;
-    } else if (!strcmp(name, "th1")) {
-        g_rt.th1 = v;
-    } else if (!strcmp(name, "th2")) {
-        g_rt.th2 = v;
-    } else if (!strcmp(name, "k1")) {
-        g_rt.k1 = v;
-    } else if (!strcmp(name, "k2")) {
-        g_rt.k2 = v;
+    } else if (!strcmp(name, "nstage")) {
+        g_rt.nstage = v;
     } else if (!strcmp(name, "ramp")) {
         g_rt.ramp = v;
     } else if (!strcmp(name, "dpi")) {
@@ -482,6 +516,10 @@ static bool ta_set(const char *name, int32_t v) {
         ta_write_cpi(v);
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
+    } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
+        g_rt.th[name[1] - '1'] = v;
+    } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
+        g_rt.kg[name[1] - '1'] = v;
     } else {
         return false;
     }
@@ -526,10 +564,9 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: mousespeed mouseaccel th1 th2 k1 k2 ramp dpi scroll\r\n");
-                ta_puts("decimals allowed, e.g. set th1 0.75\r\n");
-                ta_puts("speed unit: counts/ms (th1 1.00 = 1 count/ms)\r\n");
-                ta_puts("ramp 0=hard step, 1=continuous build-up\r\n");
+                ta_puts("names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll\r\n");
+                ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
+                ta_puts("speed unit counts/ms; k is absolute gain (200 = 2.00x)\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -546,7 +583,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "dpi") || !strcmp(name, "ramp")) {
+                if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -590,10 +627,17 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         ARG_UNUSED(dev);                                                                           \
         g_defaults.mousespeed = 100;                                                               \
         g_defaults.mouseaccel = 100;                                                               \
-        g_defaults.th1 = 100;                                                                      \
-        g_defaults.th2 = 500;                                                                      \
-        g_defaults.k1 = 200;                                                                       \
-        g_defaults.k2 = 200;                                                                       \
+        g_defaults.nstage = 5;                                                                     \
+        g_defaults.th[0] = 50;                                                                     \
+        g_defaults.th[1] = 200;                                                                    \
+        g_defaults.th[2] = 600;                                                                    \
+        g_defaults.th[3] = 1400;                                                                   \
+        g_defaults.th[4] = 3000;                                                                   \
+        g_defaults.kg[0] = 100;                                                                    \
+        g_defaults.kg[1] = 200;                                                                    \
+        g_defaults.kg[2] = 200;                                                                    \
+        g_defaults.kg[3] = 400;                                                                    \
+        g_defaults.kg[4] = 600;                                                                    \
         g_defaults.ramp = 1;                                                                       \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.scroll = 100;                                                                   \
