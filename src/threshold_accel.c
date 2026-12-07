@@ -45,9 +45,14 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_Q8 256
 
+#define TA_MAX_TL 4
+
 struct ta_rt {
+    int32_t nline;      /* how many threshold lines are active, 1..TA_MAX_TL */
+    int32_t tl_slope[TA_MAX_TL]; /* per line slope, 0 = disabled */
+    int32_t tl_mult[TA_MAX_TL];  /* per line multiplier, 100 = 1.00x */
     int32_t center;     /* crossing speed, 0.01 counts/ms */
-    int32_t tslope;     /* threshold line slope -> dead band width */
+    int32_t tslope;     /* (legacy) first threshold line slope */
     int32_t cslope;     /* dividing curve slope -> how hard it accelerates */
     int32_t mult;       /* unified multiplier on the curve */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
@@ -57,8 +62,11 @@ struct ta_rt {
 };
 
 static struct ta_rt g_rt = {
+    .nline = 1,
+    .tl_slope = {200, 300, 400, 500},
+    .tl_mult = {100, 100, 100, 100},
     .center = 200,  /* 2.00 counts/ms */
-    .tslope = 200,  /* threshold line, ~38 deg -> +-0.64 counts/ms dead band */
+    .tslope = 200,
     .cslope = 100,  /* curve tilt, ~21 deg */
     .mult = 100,
     .mousespeed = 100,
@@ -119,7 +127,8 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.center <= 0 || g_rt.tslope == 0 || g_rt.mult <= 0 ||
+        if (g_rt.nline < 0 || g_rt.nline > TA_MAX_TL || g_rt.center <= 0 ||
+            g_rt.mult <= 0 ||
             g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
             g_rt.scroll <= 0) {
             g_rt = g_defaults;
@@ -201,7 +210,7 @@ static uint32_t ta_isqrt(uint32_t v) {
  */
 #define TA_MX 768 /* saturation = 3.00x either way */
 
-static int32_t ta_gain_q8(int32_t v) {
+static int32_t ta_base_q8(int32_t v) {
     int32_t cs = g_rt.cslope;
 
     int64_t dev = (int64_t)(v - g_rt.center) * cs / 100;
@@ -424,8 +433,18 @@ static void ta_put_fix2(int32_t v) {
 static void ta_print_cfg(void) {
     ta_puts("center=");
     ta_put_fix2(g_rt.center);
-    ta_puts(" tslope=");
-    ta_put_int(g_rt.tslope);
+    ta_puts(" nline=");
+    ta_put_int(g_rt.nline);
+    for (int i = 0; i < TA_MAX_TL; i++) {
+        ta_puts(" a");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_int(g_rt.tl_slope[i]);
+        ta_puts(" m");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.tl_mult[i]);
+    }
     ta_puts(" cslope=");
     ta_put_int(g_rt.cslope);
     ta_puts(" mult=");
@@ -486,6 +505,12 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "center")) {
         g_rt.center = v;
+    } else if (!strcmp(name, "nline")) {
+        g_rt.nline = v;
+    } else if (name[0] == 'a' && name[1] >= '1' && name[1] <= '4' && name[2] == '\0') {
+        g_rt.tl_slope[name[1] - '1'] = v;
+    } else if (name[0] == 'm' && name[1] >= '1' && name[1] <= '4' && name[2] == '\0') {
+        g_rt.tl_mult[name[1] - '1'] = v;
     } else if (!strcmp(name, "tslope")) {
         g_rt.tslope = v;
     } else if (!strcmp(name, "cslope")) {
@@ -551,7 +576,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: center tslope cslope mult mousespeed maxdelta dpi scroll\r\n");
+                ta_puts("names: center cslope mult nline a1..a4 m1..m4 (m = per line mult)\r\n");
                 ta_puts("tslope sets the dead band, cslope sets how hard the zone acts\r\n");
                 
                 
@@ -571,7 +596,9 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "tslope") || !strcmp(name, "cslope")) {
+                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "tslope") || !strcmp(name, "cslope") ||
+                    !strcmp(name, "nline") || !strcmp(name, "a1") || !strcmp(name, "a2") ||
+                    !strcmp(name, "a3") || !strcmp(name, "a4")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -613,6 +640,15 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
     static struct ta_data ta_data_##n;                                                             \
     static int ta_init_##n(const struct device *dev) {                                             \
         ARG_UNUSED(dev);                                                                           \
+        g_defaults.nline = 1;
+        g_defaults.tl_slope[0] = 200;
+        g_defaults.tl_slope[1] = 300;
+        g_defaults.tl_slope[2] = 400;
+        g_defaults.tl_slope[3] = 500;
+        g_defaults.tl_mult[0] = 100;
+        g_defaults.tl_mult[1] = 100;
+        g_defaults.tl_mult[2] = 100;
+        g_defaults.tl_mult[3] = 100;
         g_defaults.tslope = 200;                                                                   \
         g_defaults.cslope = 100;                                                                   \
         g_defaults.center = 200;                                                                   \
