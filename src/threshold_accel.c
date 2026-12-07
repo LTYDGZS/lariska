@@ -188,31 +188,53 @@ static uint32_t ta_isqrt(uint32_t v) {
 
 /* v = 0.01 counts/ms -> Q8 gain
  *
- * One threshold line:  gain = 1 + slope * (v - center) * mult
+ * Two things live here:
  *
- *   below center -> gain < 1 (deceleration side)
- *   at center    -> gain = 1
- *   above center -> gain > 1 (acceleration side)
+ *   1. the threshold line (a straight reference):
+ *        line = 1 + slope * (v - center) * mult
+ *   2. the actual gain curve, a smooth saturated version of that line so
+ *      the game feels continuous instead of running away at high speed:
+ *        dev  = slope * (v - center) * mult
+ *        gain = 1 + dev * MX / (MX + |dev|)          (rational tanh)
  *
- * slope is expressed in Q8 gain per 1.00 counts/ms, so 256 means
- * +1.00x per counts/ms (a 45 degree line in the usual chart units).
+ * The curve crosses 1.00 at `center`, stays below it on the slow side
+ * (deceleration) and above it on the fast side (acceleration), and levels
+ * off at 1 +/- MX.
  */
-static int32_t ta_gain_q8(int32_t v) {
-    int32_t center = g_rt.center;
-    int32_t slope = g_rt.slope;
-    int32_t mult = g_rt.mult;
+#define TA_MX 768 /* saturation = 3.00x either way */
 
-    /* deviation in Q8: (v - center) is in 0.01 counts/ms */
-    int64_t dev = (int64_t)(v - center) * slope / 100;
-    dev = dev * mult / 100;
+static int32_t ta_gain_q8(int32_t v) {
+    int64_t dev = (int64_t)(v - g_rt.center) * g_rt.slope / 100;
+
+    dev = dev * g_rt.mult / 100;
+
+    int64_t absd = dev < 0 ? -dev : dev;
+    int64_t sat = dev * TA_MX / (TA_MX + absd);
+
+    int64_t g = TA_Q8 + sat;
+
+    if (g < 4) {
+        g = 4; /* 0.016x floor */
+    }
+    if (g > 16384) {
+        g = 16384; /* 64x */
+    }
+    return (int32_t)g;
+}
+
+/* the raw straight line, used by the console for reference */
+static int32_t ta_line_q8(int32_t v) {
+    int64_t dev = (int64_t)(v - g_rt.center) * g_rt.slope / 100;
+
+    dev = dev * g_rt.mult / 100;
 
     int64_t g = TA_Q8 + dev;
 
     if (g < 4) {
-        g = 4; /* 0.016x floor, keeps motion alive */
+        g = 4;
     }
     if (g > 16384) {
-        g = 16384; /* 64x */
+        g = 16384;
     }
     return (int32_t)g;
 }
