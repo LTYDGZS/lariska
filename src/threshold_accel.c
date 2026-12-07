@@ -54,6 +54,7 @@ struct ta_rt {
     int32_t center;     /* crossing speed, 0.01 counts/ms */
     int32_t tslope;     /* (legacy) first threshold line slope */
     int32_t cslope;     /* dividing curve slope -> how hard it accelerates */
+    int32_t curv;       /* curvature exponent, 100 = 1.00 (linear) */
     int32_t mult;       /* unified multiplier on the curve */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
@@ -68,6 +69,7 @@ static struct ta_rt g_rt = {
     .center = 200,  /* 2.00 counts/ms */
     .tslope = 200,
     .cslope = 100,  /* curve tilt, ~21 deg */
+    .curv = 100,    /* 1.00 = no shaping */
     .mult = 100,
     .mousespeed = 100,
     .maxdelta = 127,
@@ -128,7 +130,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
             return -EIO;
         }
         if (g_rt.nline < 0 || g_rt.nline > TA_MAX_TL || g_rt.center <= 0 ||
-            g_rt.mult <= 0 ||
+            g_rt.mult <= 0 || g_rt.curv <= 0 ||
             g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
             g_rt.scroll <= 0) {
             g_rt = g_defaults;
@@ -210,11 +212,66 @@ static uint32_t ta_isqrt(uint32_t v) {
  */
 #define TA_MX 768 /* saturation = 3.00x either way */
 
+/* |x|^(ph/100) in Q8, x in Q8. Fast log2/exp2 approximation, no floats. */
+static int32_t ta_pow_q8(int32_t x, int32_t ph) {
+    if (ph == 100 || x < 1) {
+        return x < 1 ? 0 : x;
+    }
+
+    int32_t m = x;
+    int32_t sh = 0;
+
+    while (m >= 512) {
+        m >>= 1;
+        sh++;
+    }
+    while (m < 256) {
+        m <<= 1;
+        sh--;
+    }
+
+    int32_t f = m - 256; /* 0..255 */
+    int64_t log2q16 = ((int64_t)sh << 16) + (((int64_t)f << 16) / 256);
+    int64_t e = log2q16 * ph / 100;
+
+    int32_t esh = (int32_t)(e >> 16);
+    int32_t efrac = (int32_t)(e & 0xFFFF);
+
+    int64_t mant = TA_Q8 + ((int64_t)efrac * TA_Q8 / 65536);
+
+    if (esh > 0) {
+        if (esh > 10) {
+            return 65536;
+        }
+        mant <<= esh;
+    } else if (esh < 0) {
+        if (esh < -10) {
+            return 1;
+        }
+        mant >>= (-esh);
+    }
+
+    if (mant < 1) {
+        mant = 1;
+    }
+    if (mant > 65536) {
+        mant = 65536;
+    }
+    return (int32_t)mant;
+}
+
 static int32_t ta_base_q8(int32_t v) {
     int32_t cs = g_rt.cslope;
 
     int64_t dev = (int64_t)(v - g_rt.center) * cs / 100;
     dev = dev * g_rt.mult / 100;
+
+    /* curvature shaping: |dev|^curv keeps the sign */
+    if (g_rt.curv != 100 && dev != 0) {
+        int32_t ad0 = (int32_t)(dev < 0 ? -dev : dev);
+        int32_t shaped = ta_pow_q8(ad0, g_rt.curv);
+        dev = (dev < 0) ? -(int64_t)shaped : (int64_t)shaped;
+    }
 
     int64_t a = dev < 0 ? -dev : dev;
     int64_t sat = dev * TA_MX / (TA_MX + a);
@@ -497,6 +554,8 @@ static void ta_print_cfg(void) {
     }
     ta_puts(" cslope=");
     ta_put_int(g_rt.cslope);
+    ta_puts(" curv=");
+    ta_put_fix2(g_rt.curv);
     ta_puts(" mult=");
     ta_put_fix2(g_rt.mult);
     ta_puts(" mousespeed=");
@@ -565,6 +624,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.tslope = v;
     } else if (!strcmp(name, "cslope")) {
         g_rt.cslope = v;
+    } else if (!strcmp(name, "curv")) {
+        g_rt.curv = v;
     } else if (!strcmp(name, "mult")) {
         g_rt.mult = v;
     } else if (!strcmp(name, "mousespeed")) {
@@ -626,7 +687,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: center cslope mult nline a1..a4 m1..m4 (m = per line mult)\r\n");
+                ta_puts("names: center cslope curv mult nline a1..a4 m1..m4\r\n");
                 ta_puts("tslope sets the dead band, cslope sets how hard the zone acts\r\n");
                 
                 
@@ -686,10 +747,10 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
 /* device init                                                         */
 /* ------------------------------------------------------------------ */
 
-#define TA_INST(n)                                                                                 \
-    static struct ta_data ta_data_##n;                                                             \
-    static int ta_init_##n(const struct device *dev) {                                             \
-        ARG_UNUSED(dev);                                                                           \
+#define TA_INST(n)                                                                             \
+    static struct ta_data ta_data_##n;                                                         \
+    static int ta_init_##n(const struct device *dev) {                                         \
+        ARG_UNUSED(dev);                                                                       \
         g_defaults.nline = 1;                                                                  \
         g_defaults.tl_slope[0] = 200;                                                          \
         g_defaults.tl_slope[1] = 300;                                                          \
@@ -699,18 +760,19 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.tl_mult[1] = 100;                                                           \
         g_defaults.tl_mult[2] = 100;                                                           \
         g_defaults.tl_mult[3] = 100;                                                           \
-        g_defaults.tslope = 200;                                                                   \
-        g_defaults.cslope = 100;                                                                   \
-        g_defaults.center = 200;                                                                   \
-        g_defaults.mult = 100;                                                                     \
-        g_defaults.mousespeed = 100;                                                               \
-        g_defaults.maxdelta = 127;                                                                 \
-        g_defaults.dpi = 1200;                                                                     \
-        g_defaults.scroll = 100;                                                                   \
-        g_rt = g_defaults;                                                                         \
-        k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
-        return 0;                                                                                  \
-    }                                                                                              \
+        g_defaults.tslope = 200;                                                               \
+        g_defaults.cslope = 100;                                                               \
+        g_defaults.curv = 100;                                                                 \
+        g_defaults.center = 200;                                                               \
+        g_defaults.mult = 100;                                                                 \
+        g_defaults.mousespeed = 100;                                                           \
+        g_defaults.maxdelta = 127;                                                             \
+        g_defaults.dpi = 1200;                                                                 \
+        g_defaults.scroll = 100;                                                               \
+        g_rt = g_defaults;                                                                     \
+        k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                           \
+        return 0;                                                                              \
+    }                                                                                          \
     DEVICE_DT_INST_DEFINE(n, ta_init_##n, NULL, &ta_data_##n, NULL, POST_KERNEL,                   \
                           CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &ta_driver_api);
 
