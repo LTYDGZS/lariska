@@ -119,7 +119,7 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.center <= 0 || g_rt.tslope <= 0 || g_rt.cslope < 0 || g_rt.mult <= 0 ||
+        if (g_rt.center <= 0 || g_rt.tslope == 0 || g_rt.mult <= 0 ||
             g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
             g_rt.scroll <= 0) {
             g_rt = g_defaults;
@@ -190,48 +190,21 @@ static uint32_t ta_isqrt(uint32_t v) {
 
 /* v = 0.01 counts/ms -> Q8 gain
  *
- * Two independent lines that only share the crossing point:
+ * The dividing curve is completely independent of the threshold line:
  *
- *   threshold line (tslope) -- picks where the zones start:
- *       delta = 128 / tslope   [counts/ms]
- *       inside  center +/- delta  nothing happens (gain stays 1.00)
- *       outside it the acceleration / deceleration zone begins
- *
- *   dividing curve (cslope) -- how hard the zone acts:
- *       dev  = cslope * distance_past_the_threshold * mult
+ *       dev  = cslope * (v - center) * mult
  *       gain = 1 + MX * dev / (MX + |dev|)      saturating tilt
+ *
+ * `tslope` only describes where the acceleration / deceleration zones
+ * begin (the threshold line drawn on the chart); turning its angle never
+ * moves or reshapes this curve.
  */
 #define TA_MX 768 /* saturation = 3.00x either way */
 
 static int32_t ta_gain_q8(int32_t v) {
-    int32_t ts = g_rt.tslope;
     int32_t cs = g_rt.cslope;
 
-    if (ts < 1) {
-        ts = 1;
-    }
-    if (cs < 0) {
-        cs = 0;
-    }
-
-    int64_t delta = (int64_t)12800 / ts;
-    if (delta < 5) {
-        delta = 5;
-    }
-
-    int64_t d = (int64_t)v - g_rt.center;
-    int64_t ad = d < 0 ? -d : d;
-
-    if (ad <= delta) {
-        return TA_Q8; /* dead band: exactly 1:1 */
-    }
-
-    int64_t e = ad - delta;
-    if (d < 0) {
-        e = -e;
-    }
-
-    int64_t dev = e * cs / 100;
+    int64_t dev = (int64_t)(v - g_rt.center) * cs / 100;
     dev = dev * g_rt.mult / 100;
 
     int64_t a = dev < 0 ? -dev : dev;
