@@ -1,9 +1,17 @@
 /*
- * Windows Pointer Ballistics 澶嶇幇 + 杩愯鏃堕厤缃? *
- * 涓ユ牸鎸?SmoothMouseXCurve / SmoothMouseYCurve 鐨?5 涓叧閿偣鍋氬垎娈电嚎鎬ф彃鍊硷紝
- * 涓嶅仛浠讳綍杩炵画鍑芥暟鎷熷悎銆傝秴杩囩 5 鐐圭敤鏈€鍚庝袱鐐圭殑鏂滅巼绾挎€у鎺ㄣ€? *
- * 閫熷害 = 鏈抚浣嶇Щ鍚戦噺鐨勬ā闀匡紙sqrt(dx虏+dy虏)锛夈€? * 鍚屼竴涓爣閲忕郴鏁颁綔鐢ㄥ埌 dx 鍜?dy锛屼笉鍒嗗埆鐙珛鍔犻€?X / Y 杞淬€? *
- * 鏇茬嚎褰掍竴鍖栵細浠ョ涓€娈垫枩鐜囦负 1.0脳锛屼娇浣庨€熸淇濇寔 1:1銆? */
+ * Windows Pointer Ballistics —— MCU 实现
+ *
+ * 严格按 SmoothMouseXCurve / SmoothMouseYCurve 的 5 个关键点分段线性插值，
+ * 不使用任何连续函数拟合；超出第 5 点用最后两点斜率线性外推。
+ *
+ * 速度 = sqrt(dx^2 + dy^2) / dt，dt 由硬件周期计数器测得（不是 tick）。
+ * 同一个标量倍率作用到 dx 和 dy，不分别独立加速 X / Y 轴。
+ *
+ * 低速数值稳定：
+ *   - dt 下限 200us、上限按“新一笔”处理
+ *   - 速度下限 1（避免 0 除法）
+ *   - 倍率下限 1.0，上限 64.0（避免爆炸）
+ */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
 
@@ -16,6 +24,7 @@
 #include <drivers/input_processor.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/time_units.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -24,26 +33,26 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TA_ONE_Q8 256
 
 /* ------------------------------------------------------------------ */
-/* Windows 榛樿寮归亾鏇茬嚎锛?6.16 瀹氱偣锛屽彇姣忎釜 POINT 鐨?X 鍒嗛噺锛?          */
-/* SmoothMouseXCurve: 0, 0x6E15, 0x14000, 0x3DC29, 0x280000            */
-/* SmoothMouseYCurve: 0, 0x111FD, 0x42400, 0x12FC00, 0x1BBC000         */
+/* Windows 默认弹道曲线（16.16 定点，取每个 POINT 的 X 分量）           */
 /* ------------------------------------------------------------------ */
 static const int32_t WIN_X[5] = {0, 0x6E15, 0x14000, 0x3DC29, 0x280000};
 static const int32_t WIN_Y[5] = {0, 0x111FD, 0x42400, 0x12FC00, 0x1BBC000};
 
-/* 绗竴娈垫枩鐜囷紙16.16锛夛紝鐢ㄤ簬鎶婃洸绾垮綊涓€鍖栧埌 1.0脳 */
-#define WIN_BASE_SLOPE ((int64_t)70141 * 65536 / 28181) /* 鈮?63105 */
+/* 第一段斜率（约 2.4889），把曲线归一化到低速 1.0x */
+#define WIN_BASE_SLOPE ((int64_t)70141 * 65536 / 28181)
 
 /* ------------------------------------------------------------------ */
 
 struct ta_rt {
-    int32_t speed;   /* 鍏ㄥ眬鍩虹鍊嶇巼锛岀櫨鍒嗘瘮 */
-    int32_t scroll;  /* 婊氳疆鍊嶇巼锛岀櫨鍒嗘瘮 */
-    int32_t dpi;     /* 浼犳劅鍣?CPI */
-    int32_t wmouse;  /* 0=閫忎紶 1=鍔犻€?2=鍔犻€?浜岀骇闃堝€肩炕鍊?*/
-    int32_t wth1;    /* MouseThreshold1锛岄粯璁?6 */
-    int32_t wth2;    /* MouseThreshold2锛岄粯璁?10 */
-    int32_t waccel;  /* mouseaccel 棰濆鍊嶇巼锛岀櫨鍒嗘瘮 */
+    int32_t speed;    /* 全局基础倍率 %，100 = 1:1 */
+    int32_t scroll;   /* 滚轮倍率 % */
+    int32_t dpi;      /* 传感器 CPI */
+    int32_t wmouse;   /* 0=透传 1=加速 2=加速+过阈值2翻倍 */
+    int32_t wth1;     /* 阈值1，单位 counts/10ms */
+    int32_t wth2;     /* 阈值2，单位 counts/10ms */
+    int32_t waccel;   /* 额外倍率 % */
+    int32_t alpha;    /* 速度 EMA 平滑：0=不平滑，1..8 */
+    int32_t look;     /* 前瞻系数 k，百分比 0..200 */
 };
 
 static struct ta_rt g_rt = {
@@ -54,15 +63,17 @@ static struct ta_rt g_rt = {
     .wth1 = 6,
     .wth2 = 10,
     .waccel = 100,
+    .alpha = 0,
+    .look = 0,
 };
 
 static struct ta_rt g_defaults;
 
-/* 供 btn_remap.c 使用。当前 keymap 直接用 &mkp，此表仅为满足链接 */
+/* 供 btn_remap.c 链接；当前 keymap 用 &mkp，不调用 */
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
 /* ------------------------------------------------------------------ */
-/* 鍙傛暟鎸佷箙鍖?                                                         */
+/* 参数持久化                                                          */
 /* ------------------------------------------------------------------ */
 
 static void ta_save_now(void);
@@ -89,8 +100,9 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.wmouse < 0 || g_rt.wmouse > 2 || g_rt.wth1 < 0 || g_rt.wth2 < 0 ||
-            g_rt.waccel < 1 || g_rt.speed < 1 || g_rt.dpi < 50 || g_rt.dpi > 26000) {
+        if (g_rt.wmouse < 0 || g_rt.wmouse > 2 || g_rt.alpha < 0 || g_rt.alpha > 8 ||
+            g_rt.look < 0 || g_rt.look > 200 || g_rt.waccel < 1 || g_rt.speed < 1 ||
+            g_rt.dpi < 50 || g_rt.dpi > 26000) {
             g_rt = g_defaults;
         }
         return 0;
@@ -104,10 +116,8 @@ SETTINGS_STATIC_HANDLER_DEFINE(ta_cfg, "ta", NULL, ta_settings_load_cb, NULL, NU
 /* DPI                                                                 */
 /* ------------------------------------------------------------------ */
 
-static const struct device *ta_mouse_dev(void) { return DEVICE_DT_GET(DT_NODELABEL(mou0)); }
-
 static bool ta_apply_dpi(void) {
-    const struct device *dev = ta_mouse_dev();
+    const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(mou0));
 
     if (!dev || !device_is_ready(dev)) {
         return false;
@@ -125,7 +135,7 @@ static void ta_dpi_work_handler(struct k_work *work) {
 static K_WORK_DELAYABLE_DEFINE(ta_dpi_work, ta_dpi_work_handler);
 
 /* ------------------------------------------------------------------ */
-/* 鏁存暟骞虫柟鏍?                                                         */
+/* 整数平方根                                                          */
 /* ------------------------------------------------------------------ */
 
 static uint32_t ta_isqrt(uint32_t v) {
@@ -148,16 +158,13 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Windows 寮归亾瀛︽牳蹇?                                                 */
+/* 曲线                                                                */
 /* ------------------------------------------------------------------ */
 
-/* 鍦?5 涓叧閿偣涓婂仛鍒嗘绾挎€ф彃鍊硷紙杈撳叆杈撳嚭閮芥槸 16.16锛夛紝
- * 瓒呭嚭绗?5 鐐圭敤鏈€鍚庝袱鐐规枩鐜囩嚎鎬у鎺ㄣ€?*/
 static int64_t ta_win_interp(int64_t x) {
     if (x <= 0) {
         return 0;
     }
-
     for (int i = 1; i < 5; i++) {
         if (x <= WIN_X[i]) {
             int64_t x0 = WIN_X[i - 1], x1 = WIN_X[i];
@@ -165,8 +172,6 @@ static int64_t ta_win_interp(int64_t x) {
             return y0 + (x - x0) * (y1 - y0) / (x1 - x0);
         }
     }
-
-    /* 澶栨帹锛氭渶鍚庝袱鐐圭殑鐩寸嚎 */
     {
         int64_t x0 = WIN_X[3], x1 = WIN_X[4];
         int64_t y0 = WIN_Y[3], y1 = WIN_Y[4];
@@ -174,25 +179,23 @@ static int64_t ta_win_interp(int64_t x) {
     }
 }
 
-/* 杩斿洖 Q8 绯绘暟锛?56 = 1.0脳锛?*/
-static int32_t ta_ballistics_gain_q8(int32_t s_counts) {
-    int64_t x = (int64_t)s_counts << 16; /* counts 鈫?16.16 */
-
-    if (x <= WIN_X[0]) {
+/* 输入 v10（counts/10ms），返回 Q8 倍率 */
+static int32_t ta_ballistics_q8(int32_t v10) {
+    if (v10 <= 0) {
         return TA_ONE_Q8;
     }
 
+    int64_t x = (int64_t)v10 << 16;
     int64_t y = ta_win_interp(x);
     if (y <= 0) {
         return TA_ONE_Q8;
     }
 
-    /* 绯绘暟 = (y / x) / 绗竴娈垫枩鐜?*/
-    int64_t ratio = (y << 16) / x;             /* 16.16 */
+    int64_t ratio = (y << 16) / x; /* 16.16 比例 */
     int64_t g = ratio * TA_ONE_Q8 / WIN_BASE_SLOPE;
 
     if (g < TA_ONE_Q8) {
-        g = TA_ONE_Q8; /* 涓嶅噺閫?*/
+        g = TA_ONE_Q8;
     }
     if (g > 64 * TA_ONE_Q8) {
         g = 64 * TA_ONE_Q8;
@@ -200,26 +203,23 @@ static int32_t ta_ballistics_gain_q8(int32_t s_counts) {
     return (int32_t)g;
 }
 
-/* 缁煎悎绯绘暟锛歐indows 鏇茬嚎 脳 mouseaccel 脳 mousespeed */
-static int32_t ta_total_gain_q8(int32_t mag) {
+static int32_t ta_total_gain_q8(int32_t v10) {
     int32_t g = TA_ONE_Q8;
 
-    if (g_rt.wmouse != 0 && mag >= g_rt.wth1) {
-        g = ta_ballistics_gain_q8(mag);
-
-        if (g_rt.wmouse >= 2 && g_rt.wth2 > 0 && mag >= g_rt.wth2) {
+    if (g_rt.wmouse != 0 && v10 >= g_rt.wth1) {
+        g = ta_ballistics_q8(v10);
+        if (g_rt.wmouse >= 2 && g_rt.wth2 > 0 && v10 >= g_rt.wth2) {
             g *= 2;
         }
     }
 
     g = (int32_t)(((int64_t)g * g_rt.waccel) / 100);
     g = (int32_t)(((int64_t)g * g_rt.speed) / 100);
-
     return g;
 }
 
 /* ------------------------------------------------------------------ */
-/* 杈撳叆澶勭悊鍣?                                                         */
+/* 输入处理器                                                          */
 /* ------------------------------------------------------------------ */
 
 struct ta_data {
@@ -228,6 +228,10 @@ struct ta_data {
     int32_t rem_wheel;
     int32_t last_x;
     int32_t last_y;
+    uint32_t last_cyc;
+    int32_t v_ema;
+    int32_t v_prev;
+    bool has_prev;
 };
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
@@ -261,14 +265,12 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    /* 婊氳疆鍙仛鍊嶇巼缂╂斁 */
     if (event->code == INPUT_REL_WHEEL || event->code == INPUT_REL_HWHEEL) {
         int32_t v = event->value;
 
         if (v == 0 || g_rt.scroll == 100) {
             return ZMK_INPUT_PROC_CONTINUE;
         }
-
         int32_t scaled = v * g_rt.scroll + d->rem_wheel;
         int32_t out = scaled / 100;
         d->rem_wheel = scaled - out * 100;
@@ -280,17 +282,68 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    /* 璁板綍鏈€鏂扮殑涓€瀵逛綅绉伙紝鐢ㄤ簬浼扮畻鍚戦噺妯￠暱 */
     if (event->code == INPUT_REL_X) {
         d->last_x = event->value;
     } else {
         d->last_y = event->value;
     }
 
-    uint32_t mag = ta_isqrt((uint32_t)(d->last_x * d->last_x) +
-                            (uint32_t)(d->last_y * d->last_y));
+    /* ---- 硬件周期时间戳 → dt ---- */
+    uint32_t now = k_cycle_get_32();
+    uint32_t delta = now - d->last_cyc;
+    d->last_cyc = now;
 
-    int32_t g = ta_total_gain_q8((int32_t)mag);
+    uint32_t dt_us = k_cyc_to_us_floor32(delta);
+    if (dt_us < 200) {
+        dt_us = 200; /* 防止极短间隔导致速度爆炸 */
+    } else if (dt_us > 100000) {
+        dt_us = 1000; /* 停顿后第一包：按 1ms 处理，避免速度骤降为 0 */
+    }
+
+    /* ---- 向量模长 ---- */
+    int32_t a = d->last_x;
+    int32_t b = d->last_y;
+    uint32_t mag = ta_isqrt((uint32_t)(a * a) + (uint32_t)(b * b));
+
+    /* ---- 速度：counts / 10ms ---- */
+    int32_t v_inst = (int32_t)(((uint64_t)mag * 10000u) / dt_us);
+    if (v_inst < 1) {
+        v_inst = 1;
+    }
+    if (v_inst > 100000) {
+        v_inst = 100000;
+    }
+
+    /* ---- 可选 EMA ---- */
+    int32_t v_ema;
+    if (g_rt.alpha <= 0 || !d->has_prev) {
+        v_ema = v_inst;
+    } else {
+        v_ema = d->v_ema + ((v_inst - d->v_ema) >> g_rt.alpha);
+        if (v_ema < 1) {
+            v_ema = 1;
+        }
+    }
+
+    /* ---- 前瞻项：v_used = v + k * (v - v_prev) ---- */
+    int32_t v_used = v_ema;
+    if (g_rt.look > 0 && d->has_prev) {
+        int64_t trend = (int64_t)(v_ema - d->v_prev) * g_rt.look / 100;
+        int64_t tmp = (int64_t)v_ema + trend;
+        if (tmp < 1) {
+            tmp = 1;
+        }
+        if (tmp > 200000) {
+            tmp = 200000;
+        }
+        v_used = (int32_t)tmp;
+    }
+
+    d->v_prev = v_ema;
+    d->v_ema = v_ema;
+    d->has_prev = true;
+
+    int32_t g = ta_total_gain_q8(v_used);
 
     if (event->code == INPUT_REL_X) {
         event->value = (int16_t)ta_scale(event->value, g, &d->rem_x);
@@ -306,7 +359,7 @@ static const struct zmk_input_processor_driver_api ta_driver_api = {
 };
 
 /* ------------------------------------------------------------------ */
-/* 涓插彛鍛戒护                                                            */
+/* 串口命令                                                            */
 /* ------------------------------------------------------------------ */
 
 #if DT_NODE_EXISTS(DT_NODELABEL(cdc_acm_uart0))
@@ -354,6 +407,10 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.wth2);
     ta_puts(" waccel=");
     ta_put_int(g_rt.waccel);
+    ta_puts(" alpha=");
+    ta_put_int(g_rt.alpha);
+    ta_puts(" look=");
+    ta_put_int(g_rt.look);
     ta_puts(" speed=");
     ta_put_int(g_rt.speed);
     ta_puts(" scroll=");
@@ -367,11 +424,15 @@ static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "wmouse")) {
         g_rt.wmouse = CLAMP(v, 0, 2);
     } else if (!strcmp(name, "wth1")) {
-        g_rt.wth1 = CLAMP(v, 0, 1000);
+        g_rt.wth1 = CLAMP(v, 0, 100000);
     } else if (!strcmp(name, "wth2")) {
-        g_rt.wth2 = CLAMP(v, 0, 1000);
+        g_rt.wth2 = CLAMP(v, 0, 100000);
     } else if (!strcmp(name, "waccel")) {
         g_rt.waccel = CLAMP(v, 1, 2000);
+    } else if (!strcmp(name, "alpha")) {
+        g_rt.alpha = CLAMP(v, 0, 8);
+    } else if (!strcmp(name, "look")) {
+        g_rt.look = CLAMP(v, 0, 200);
     } else if (!strcmp(name, "speed")) {
         g_rt.speed = CLAMP(v, 1, 2000);
     } else if (!strcmp(name, "scroll")) {
@@ -419,8 +480,11 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_print_cfg();
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: wmouse wth1 wth2 waccel speed scroll dpi\r\n");
+                ta_puts("names: wmouse wth1 wth2 waccel alpha look speed scroll dpi\r\n");
+                ta_puts("v unit: counts/10ms  (1 counts/10ms = 100 counts/s)\r\n");
                 ta_puts("wmouse: 0=off 1=on 2=on+double above wth2\r\n");
+                ta_puts("alpha: 0=no smoothing, 1..8 EMA shift (lag = 2^alpha packets)\r\n");
+                ta_puts("look: 0..200%, v_used = v + look*(v-v_prev)/100\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -464,7 +528,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
 #endif /* TA_HAS_CDC */
 
 /* ------------------------------------------------------------------ */
-/* 璁惧鍒濆鍖?                                                         */
+/* 设备初始化                                                          */
 /* ------------------------------------------------------------------ */
 
 #define TA_INST(n)                                                                                 \
@@ -475,9 +539,11 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.scroll = 100;                                                                   \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.wmouse = 1;                                                                     \
-        g_defaults.wth1 = 6;                                                                       \
-        g_defaults.wth2 = 10;                                                                      \
+        g_defaults.wth1 = 6;                                                                      \
+        g_defaults.wth2 = 10;                                                                     \
         g_defaults.waccel = 100;                                                                   \
+        g_defaults.alpha = 0;                                                                      \
+        g_defaults.look = 0;                                                                       \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
