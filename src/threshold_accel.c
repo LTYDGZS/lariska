@@ -46,9 +46,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define TA_Q8 256
 
 struct ta_rt {
-    int32_t pivot;      /* mid speed where gain == 1.00, 0.01 counts/ms */
-    int32_t ratio;      /* fast end sits at pivot*ratio, low end at pivot/ratio */
-    int32_t maxg;       /* gain at the fast end, 100 = 1.00x */
+    int32_t pivot;      /* speed where gain == 1.00, 0.01 counts/ms */
+    int32_t ratio;      /* fast end at pivot*ratio, slow end at pivot/ratio */
+    int32_t maxg;       /* gain at the fast end; slow end is 1/maxg */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
     int32_t dpi;
@@ -56,9 +56,9 @@ struct ta_rt {
 };
 
 static struct ta_rt g_rt = {
-    .pivot = 200,      /* 2.00 counts/ms */
-    .ratio = 800,      /* 8.00x span each side */
-    .maxg = 300,       /* x3.00 at the fast end, x0.33 at the slow end */
+    .pivot = 200,   /* 2.00 counts/ms */
+    .ratio = 800,   /* 8.00x each side */
+    .maxg = 300,    /* x3.00 fast end, x0.33 slow end */
     .mousespeed = 100,
     .maxdelta = 127,
     .dpi = 1200,
@@ -186,38 +186,45 @@ static uint32_t ta_isqrt(uint32_t v) {
 /* symmetric gain curve                                                */
 /* ------------------------------------------------------------------ */
 
-/* v = 0.01 counts/ms -> Q8 gain */
+/* v = 0.01 counts/ms -> Q8 gain
+ *
+ * Symmetric curve around pivot (gain 1.00):
+ *   v <= pivot/ratio       -> 1/maxg      (red, slower than 1:1)
+ *   pivot/ratio .. pivot   -> 1/maxg .. 1.00
+ *   pivot .. pivot*ratio   -> 1.00 .. maxg
+ *   v >= pivot*ratio       -> maxg        (green, faster)
+ */
 static int32_t ta_gain_q8(int32_t v) {
     int32_t pivot = g_rt.pivot;
     int32_t ratio = g_rt.ratio;
-    int64_t top = (int64_t)g_rt.maxg * TA_Q8 / 100;   /* gain at the fast end */
-    int64_t bot = (int64_t)100 * TA_Q8 / g_rt.maxg;   /* gain at the slow end = 1/R */
+    int64_t top = (int64_t)g_rt.maxg * TA_Q8 / 100;
+    int64_t bot;
+
+    if (g_rt.maxg < 1) {
+        top = TA_Q8;
+    }
+    if (top < 1) {
+        top = 1;
+    }
+    bot = (int64_t)TA_Q8 * TA_Q8 / top; /* 1/maxg in Q8 */
+    if (bot < 1) {
+        bot = 1;
+    }
 
     if (pivot < 1) {
         pivot = 1;
     }
     if (ratio < 101) {
-        ratio = 101; /* at least 1.01, so the span is non-zero */
-    }
-    if (g_rt.maxg < 1) {
-        top = TA_Q8;
-        bot = TA_Q8;
-    }
-    if (top < 1) {
-        top = 1;
-    }
-    if (bot < 1) {
-        bot = 1;
+        ratio = 101;
     }
 
-    int32_t v_lo = pivot * 100 / ratio; /* pivot / ratio */
+    int32_t v_lo = pivot * 100 / ratio;
     int32_t v_hi = (int32_t)(((int64_t)pivot * ratio) / 100);
-
     if (v_lo < 1) {
         v_lo = 1;
     }
-    if (v_hi <= v_lo) {
-        v_hi = v_lo + 1;
+    if (v_hi <= pivot) {
+        v_hi = pivot + 1;
     }
 
     if (v <= v_lo) {
@@ -563,9 +570,9 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
                 ta_puts("names: pivot ratio maxg mousespeed maxdelta dpi scroll\r\n");
-                ta_puts("pivot = speed with gain 1.00 (counts/ms)\r\n");
-                ta_puts("ratio = fast end at pivot*ratio, slow end at pivot/ratio\r\n");
-                ta_puts("maxg  = gain at the fast end; slow end is 1/maxg\r\n");
+                ta_puts("symmetric: pivot/ratio -> 1/maxg ; pivot -> 1.00 ; pivot*ratio -> maxg\r\n");
+                
+                
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
