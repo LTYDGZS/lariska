@@ -284,6 +284,65 @@ static int32_t ta_stage_gain_q8(int32_t ve) {
     return (int32_t)g;
 }
 
+/* approximate g^(a/100) in Q8, a = 0..400. No floating point.
+ * Uses log2 decomposition: g = 256 * 2^sh * (1 + f/256). */
+static int32_t ta_pow_q8(int32_t g, int32_t a) {
+    if (a == 100) {
+        return g;
+    }
+    if (a <= 0) {
+        return TA_Q8;
+    }
+    if (g < 1) {
+        g = 1;
+    }
+
+    int32_t x = g;
+    int32_t sh = 0; /* g == 256 * 2^sh * (1 + f/256) */
+
+    while (x >= 512) {
+        x >>= 1;
+        sh++;
+    }
+    while (x < 256) {
+        x <<= 1;
+        sh--;
+    }
+
+    /* log2(g) in Q16 : (sh << 16) + fraction */
+    int32_t f = x - 256; /* 0..255 */
+    int64_t log2q16 = ((int64_t)sh << 16) + (((int64_t)f << 16) / 256);
+
+    /* multiply the exponent, then rebuild 2^(e) */
+    int64_t e = log2q16 * a / 100;
+    int32_t esh = (int32_t)(e >> 16);
+    int32_t efrac = (int32_t)(e & 0xFFFF); /* 0..65535 */
+
+    /* 2^efrac/65536 approximated linearly: 1 + frac */
+    int64_t mant = TA_Q8 + ((int64_t)efrac * TA_Q8 / 65536);
+
+    /* apply 2^esh by shifting */
+    if (esh > 0) {
+        if (esh > 8) {
+            return 65536;
+        }
+        mant <<= esh;
+    } else if (esh < 0) {
+        if (esh < -8) {
+            return 1;
+        }
+        mant >>= (-esh);
+    }
+
+    if (mant < 1) {
+        mant = 1;
+    }
+    if (mant > 65536) {
+        mant = 65536;
+    }
+    return (int32_t)mant;
+}
+
 /* ------------------------------------------------------------------ */
 /* input processor                                                     */
 /* ------------------------------------------------------------------ */
@@ -461,9 +520,11 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             g = target; /* no filtering */
         }
 
-        /* global multipliers AFTER the filter: they are plain scaling and
-         * must not be smoothed by the follower */
-        g = (int32_t)(((int64_t)g_cur_gain_q8 * g_rt.mouseaccel) / 100);
+        /* global multipliers AFTER the filter.
+         * mouseaccel is non-linear: it raises the gain to a power, so 1.00
+         * keeps the curve, >1.00 bends it up, <1.00 flattens it.
+         * mousespeed stays a plain linear multiplier. */
+        g = ta_pow_q8(g, g_rt.mouseaccel);
         g = (int32_t)(((int64_t)g * g_rt.mousespeed) / 100);
 
         if (g < 1) {
@@ -739,8 +800,9 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 }
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
-                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") || !strcmp(name, "dz") || !strcmp(name, "lo") ||
-                    !strcmp(name, "softup") || !strcmp(name, "softdown") || !strcmp(name, "filter")) {
+                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") ||
+                    !strcmp(name, "softup") || !strcmp(name, "softdown") ||
+                    !strcmp(name, "filter")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
