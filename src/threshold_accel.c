@@ -230,6 +230,56 @@ static int32_t ta_base_q8(int32_t v) {
     return (int32_t)g;
 }
 
+/* Threshold lines only scale the base curve inside their zone; they never
+ * reshape it. Every active line the current speed has passed contributes its
+ * own multiplier, and the multipliers of several passed lines compound. */
+static int32_t ta_gain_q8(int32_t v) {
+    int64_t g = ta_base_q8(v);
+    int64_t m = 100;
+    int n = g_rt.nline;
+
+    if (n < 0) {
+        n = 0;
+    } else if (n > TA_MAX_TL) {
+        n = TA_MAX_TL;
+    }
+
+    int64_t d0 = (int64_t)v - g_rt.center;
+    int64_t ad0 = d0 < 0 ? -d0 : d0;
+
+    for (int i = 0; i < n; i++) {
+        int32_t s = g_rt.tl_slope[i];
+        int32_t mu;
+
+        if (s == 0) {
+            continue;
+        }
+
+        int64_t d = (int64_t)12800 / (s > 0 ? s : -s);
+        if (d < 5) {
+            d = 5;
+        }
+        if (ad0 < d) {
+            continue;
+        }
+
+        mu = g_rt.tl_mult[i];
+        if (mu > 0) {
+            m = m * mu / 100;
+        }
+    }
+
+    g = g * m / 100;
+
+    if (g < 4) {
+        g = 4;
+    }
+    if (g > 16384) {
+        g = 16384;
+    }
+    return (int32_t)g;
+}
+
 /* ------------------------------------------------------------------ */
 /* input processor                                                     */
 /* ------------------------------------------------------------------ */
