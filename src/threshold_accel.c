@@ -443,7 +443,7 @@ static void ta_print_cfg(void) {
     ta_puts("center=");
     ta_put_fix2(g_rt.center);
     ta_puts(" slope=");
-    ta_put_fix2(g_rt.slope);
+    ta_put_int(g_rt.slope);
     ta_puts(" mult=");
     ta_put_fix2(g_rt.mult);
     ta_puts(" mousespeed=");
@@ -585,7 +585,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi")) {
+                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "slope")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
