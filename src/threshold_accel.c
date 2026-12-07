@@ -58,7 +58,8 @@ struct ta_rt {
     int32_t mousespeed; /* 100 = 1.00x */
     int32_t mouseaccel; /* 100 = 1.00x */
     int32_t nstage;     /* 1..3 */
-    int32_t dz;         /* dead zone: below it speed is pure 1:1 */
+    int32_t dz;         /* dead zone: below it the gain is lo */
+    int32_t lo;         /* gain below the dead zone, 100 = 1.00x, may be < 100 */
     int32_t o[TA_MAX_ST]; /* offsets, measured after the dead zone */
     int32_t kg[TA_MAX_ST];
     int32_t ramp;
@@ -75,6 +76,7 @@ static struct ta_rt g_rt = {
     .mouseaccel = 100,
     .nstage = 3,
     .dz = 20,                  /* 0.20 counts/ms dead zone */
+    .lo = 70,                  /* x0.70 at crawl speed: finer aim */
     .o = {30, 380, 1180},      /* offsets after the dead zone */
     .kg = {200, 250, 400},     /* x2.00 x2.50 x4.00 */
     .ramp = 1,
@@ -242,11 +244,16 @@ static int32_t ta_stage_gain_q8(int32_t ve) {
 
     st = ta_stage_of(ve);
 
+    int64_t lg = (int64_t)g_rt.lo * TA_Q8 / 100;
+    if (lg < 1) {
+        lg = 1;
+    }
+
     if (g_rt.ramp == 0) {
-        g = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
+        g = (st == 0) ? lg : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
     } else {
         int32_t x0 = (st == 0) ? 0 : g_rt.o[st - 1];
-        int64_t g0 = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
+        int64_t g0 = (st == 0) ? lg : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
 
         if (st >= n) {
             g = g0;
@@ -395,11 +402,34 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             ve = 0;
         }
 
-        int32_t target = (v < g_rt.dz) ? TA_Q8 : ta_stage_gain_q8(ve);
+        int32_t target = (v < g_rt.dz) ? (int32_t)((int64_t)g_rt.lo * TA_Q8 / 100)
+                                       : ta_stage_gain_q8(ve);
+        if (target < 1) {
+            target = 1;
+        }
 
         if (g_rt.filter == 0) {
-            /* low-pass: gain follows its target, both directions */
-            int32_t sh = (target > g_cur_gain_q8) ? g_rt.softup : g_rt.softdown;
+            /* low-pass: gain follows its target, both directions.
+             * The slower the hand moves, the faster the gain is allowed to
+             * fall back, so deceleration is tracked more tightly than
+             * acceleration. */
+            int32_t su = g_rt.softup;
+            int32_t sd = g_rt.softdown;
+
+            if (target < g_cur_gain_q8) {
+                int32_t slow_ref = g_rt.dz + g_rt.o[0];
+                if (slow_ref > 0 && v < slow_ref) {
+                    sd -= 1; /* crawling: drop faster */
+                    if (v * 2 < slow_ref) {
+                        sd -= 1; /* very slow: drop even faster */
+                    }
+                }
+                if (sd < 0) {
+                    sd = 0;
+                }
+            }
+
+            int32_t sh = (target > g_cur_gain_q8) ? su : sd;
             if (sh > 0) {
                 if (sh > 8) {
                     sh = 8;
@@ -526,6 +556,8 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.nstage);
     ta_puts(" dz=");
     ta_put_fix2(g_rt.dz);
+    ta_puts(" lo=");
+    ta_put_fix2(g_rt.lo);
     for (int i = 0; i < TA_MAX_ST; i++) {
         ta_puts(" o");
         ta_put_int(i + 1);
@@ -608,6 +640,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.nstage = v;
     } else if (!strcmp(name, "dz")) {
         g_rt.dz = v;
+    } else if (!strcmp(name, "lo")) {
+        g_rt.lo = v;
     } else if (!strcmp(name, "ramp")) {
         g_rt.ramp = v;
     } else if (!strcmp(name, "softup")) {
@@ -683,7 +717,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: dz o1..o3 k1..k3 nstage ramp softup softdown\r\n");
+                ta_puts("names: dz lo o1..o3 k1..k3 nstage ramp softup softdown\r\n");
                 ta_puts("       mousespeed mouseaccel maxdelta dpi scroll\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
                 ta_puts("softup/softdown: 0 = instant, higher = softer (slower)\r\n");
@@ -705,7 +739,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 }
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
-                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") || !strcmp(name, "dz") ||
+                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") || !strcmp(name, "dz") || !strcmp(name, "lo") ||
                     !strcmp(name, "softup") || !strcmp(name, "softdown") || !strcmp(name, "filter")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
@@ -752,6 +786,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.mouseaccel = 100;                                                               \
         g_defaults.nstage = 3;                                                                     \
         g_defaults.dz = 20;                                                                        \
+        g_defaults.lo = 70;                                                                        \
         g_defaults.o[0] = 30;                                                                      \
         g_defaults.o[1] = 380;                                                                     \
         g_defaults.o[2] = 1180;                                                                    \
