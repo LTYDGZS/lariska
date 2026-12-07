@@ -1,25 +1,19 @@
 /*
- * Mouse input processor -- one symmetric speed->gain curve
+ * Mouse input processor -- accumulated pixel threshold
  *
- * The whole model is three numbers:
+ * The pointer moves 1:1 until the mouse has travelled `px` counts since it
+ * last started moving. The instant that amount is reached the gain jumps to
+ * `boost` (a step, not a ramp). Stopping resets the accumulator, so the next
+ * movement has to build up again.
  *
- *   pivot : the speed (0.01 counts/ms) where the gain is exactly 1.00x
- *   R     : the gain at the fast end
- *   ratio : how many times pivot the fast end sits at
+ *   counted pixels < px     -> x1.00  (plain 1:1)
+ *   counted pixels >= px    -> x boost (instant)
+ *   speed < idle            -> accumulator resets to 0
  *
- * The curve is symmetric around pivot in speed-ratio space:
+ * Speed comes from a hardware cycle-counter timestamp:
+ *   v = sqrt(dx^2 + dy^2) / dt      [unit: 0.01 counts/ms]
  *
- *   v <= pivot/ratio        -> 1/R            (red zone, slower than 1:1)
- *   pivot/ratio .. pivot    -> 1/R .. 1.00    (red zone ramps up)
- *   pivot .. pivot*ratio    -> 1.00 .. R      (green zone ramps up)
- *   v >= pivot*ratio        -> R              (green zone, faster)
- *
- * so a doubling of speed above the pivot is mirrored by a halving below it.
- *
- * X and Y of one poll share one dt and one gain, otherwise the second axis
- * would get a hugely overestimated speed and run faster than the first.
- *
- * maxdelta caps the per-report delta so a big gain cannot flood the OS.
+ * maxdelta caps the per-report delta so a big boost cannot flood the OS.
  * The excess stays in the remainder, so no motion is lost.
  *
  * All tunables are hundredths fixed point; the console accepts decimals.
@@ -45,18 +39,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_Q8 256
 
-#define TA_MAX_TL 4
-
 struct ta_rt {
-    int32_t nline;      /* how many threshold lines are active, 1..TA_MAX_TL */
-    int32_t tl_slope[TA_MAX_TL]; /* per line slope, 0 = disabled */
-    int32_t tl_mult[TA_MAX_TL];  /* per line multiplier, 100 = 1.00x */
-    int32_t center;     /* crossing speed, 0.01 counts/ms */
-    int32_t tslope;     /* (legacy) first threshold line slope */
-    int32_t cslope;     /* dividing curve slope -> how hard it accelerates */
-    int32_t curv;       /* curvature exponent, 100 = 1.00 (linear) */
-    int32_t acc;        /* acceleration (speed derivative) boost, 0 = off */
-    int32_t mult;       /* unified multiplier on the curve */
+    int32_t px;         /* counted movement needed to trigger, 100 = 1 count */
+    int32_t boost;      /* gain after the trigger, 100 = 1.00x */
+    int32_t idle;       /* below this speed the accumulator resets, 0.01 c/ms */
     int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
     int32_t maxdelta;   /* per-report delta cap */
     int32_t dpi;
@@ -64,15 +50,9 @@ struct ta_rt {
 };
 
 static struct ta_rt g_rt = {
-    .nline = 1,
-    .tl_slope = {200, 300, 400, 500},
-    .tl_mult = {100, 100, 100, 100},
-    .center = 200,  /* 2.00 counts/ms */
-    .tslope = 200,
-    .cslope = 100,  /* curve tilt, ~21 deg */
-    .curv = 100,    /* 1.00 = no shaping */
-    .acc = 0,       /* acceleration term off by default */
-    .mult = 100,
+    .px = 2000,    /* 20 counts */
+    .boost = 200,  /* x2.00 */
+    .idle = 30,    /* 0.30 counts/ms */
     .mousespeed = 100,
     .maxdelta = 127,
     .dpi = 1200,
@@ -85,6 +65,7 @@ static bool g_dirty;
 static int32_t g_applied_cpi = -1;
 static int32_t g_live_v;
 static int32_t g_live_g = 100;
+static int32_t g_live_acc;
 
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
@@ -126,15 +107,13 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
 
     if (settings_name_steq(name, "rt", &next) && !next) {
         if (len != sizeof(struct ta_rt)) {
-            return -EINVAL;
+            return -EINVAL; /* older layout: keep the defaults */
         }
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.nline < 0 || g_rt.nline > TA_MAX_TL || g_rt.center <= 0 ||
-            g_rt.mult <= 0 || g_rt.curv <= 0 ||
-            g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 ||
-            g_rt.scroll <= 0) {
+        if (g_rt.px < 0 || g_rt.boost <= 0 || g_rt.idle < 0 || g_rt.mousespeed <= 0 ||
+            g_rt.dpi <= 0 || g_rt.dpi > 40000 || g_rt.scroll <= 0) {
             g_rt = g_defaults;
         }
         g_applied_cpi = -1;
@@ -198,148 +177,6 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* symmetric gain curve                                                */
-/* ------------------------------------------------------------------ */
-
-/* v = 0.01 counts/ms -> Q8 gain
- *
- * The dividing curve is completely independent of the threshold line:
- *
- *       dev  = cslope * (v - center) * mult
- *       gain = 1 + MX * dev / (MX + |dev|)      saturating tilt
- *
- * `tslope` only describes where the acceleration / deceleration zones
- * begin (the threshold line drawn on the chart); turning its angle never
- * moves or reshapes this curve.
- */
-#define TA_MX 768 /* saturation = 3.00x either way */
-
-/* |x|^(ph/100) in Q8, x in Q8. Fast log2/exp2 approximation, no floats. */
-static int32_t ta_pow_q8(int32_t x, int32_t ph) {
-    if (ph == 100 || x < 1) {
-        return x < 1 ? 0 : x;
-    }
-
-    int32_t m = x;
-    int32_t sh = 0;
-
-    while (m >= 512) {
-        m >>= 1;
-        sh++;
-    }
-    while (m < 256) {
-        m <<= 1;
-        sh--;
-    }
-
-    int32_t f = m - 256; /* 0..255 */
-    int64_t log2q16 = ((int64_t)sh << 16) + (((int64_t)f << 16) / 256);
-    int64_t e = log2q16 * ph / 100;
-
-    int32_t esh = (int32_t)(e >> 16);
-    int32_t efrac = (int32_t)(e & 0xFFFF);
-
-    int64_t mant = TA_Q8 + ((int64_t)efrac * TA_Q8 / 65536);
-
-    if (esh > 0) {
-        if (esh > 10) {
-            return 65536;
-        }
-        mant <<= esh;
-    } else if (esh < 0) {
-        if (esh < -10) {
-            return 1;
-        }
-        mant >>= (-esh);
-    }
-
-    if (mant < 1) {
-        mant = 1;
-    }
-    if (mant > 65536) {
-        mant = 65536;
-    }
-    return (int32_t)mant;
-}
-
-static int32_t ta_base_q8(int32_t v) {
-    int32_t cs = g_rt.cslope;
-
-    int64_t dev = (int64_t)(v - g_rt.center) * cs / 100;
-    dev = dev * g_rt.mult / 100;
-
-    /* curvature shaping: |dev|^curv keeps the sign */
-    if (g_rt.curv != 100 && dev != 0) {
-        int32_t ad0 = (int32_t)(dev < 0 ? -dev : dev);
-        int32_t shaped = ta_pow_q8(ad0, g_rt.curv);
-        dev = (dev < 0) ? -(int64_t)shaped : (int64_t)shaped;
-    }
-
-    int64_t a = dev < 0 ? -dev : dev;
-    int64_t sat = dev * TA_MX / (TA_MX + a);
-
-    int64_t g = TA_Q8 + sat;
-
-    if (g < 4) {
-        g = 4;
-    }
-    if (g > 16384) {
-        g = 16384;
-    }
-    return (int32_t)g;
-}
-
-/* Threshold lines only scale the base curve inside their zone; they never
- * reshape it. Every active line the current speed has passed contributes its
- * own multiplier, and the multipliers of several passed lines compound. */
-static int32_t ta_gain_q8(int32_t v) {
-    int64_t g = ta_base_q8(v);
-    int64_t m = 100;
-    int n = g_rt.nline;
-
-    if (n < 0) {
-        n = 0;
-    } else if (n > TA_MAX_TL) {
-        n = TA_MAX_TL;
-    }
-
-    int64_t d0 = (int64_t)v - g_rt.center;
-    int64_t ad0 = d0 < 0 ? -d0 : d0;
-
-    for (int i = 0; i < n; i++) {
-        int32_t s = g_rt.tl_slope[i];
-        int32_t mu;
-
-        if (s == 0) {
-            continue;
-        }
-
-        int64_t d = (int64_t)12800 / (s > 0 ? s : -s);
-        if (d < 5) {
-            d = 5;
-        }
-        if (ad0 < d) {
-            continue;
-        }
-
-        mu = g_rt.tl_mult[i];
-        if (mu > 0) {
-            m = m * mu / 100;
-        }
-    }
-
-    g = g * m / 100;
-
-    if (g < 4) {
-        g = 4;
-    }
-    if (g > 16384) {
-        g = 16384;
-    }
-    return (int32_t)g;
-}
-
-/* ------------------------------------------------------------------ */
 /* input processor                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -352,9 +189,7 @@ struct ta_data {
     uint32_t last_cyc;
     int32_t last_gain;
     bool gain_valid;
-    int32_t last_v;   /* previous speed, for the acceleration term */
-    int32_t acc_state; /* smoothed d(speed), Q8 gain units */
-    bool v_valid;
+    int32_t acc_px; /* counted movement since the last stop, 100 = 1 count */
 };
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
@@ -429,7 +264,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
     int32_t g;
 
-    /* one poll cycle shares dt and gain between both axes */
+    /* one poll cycle shares dt, speed and gain between both axes */
     if (dt_us < 250 && d->gain_valid) {
         g = d->last_gain;
     } else {
@@ -454,28 +289,23 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             v = 0;
         }
 
-        g = ta_gain_q8(v);
-
-        /* speed-derivative term: extra punch only while the hand is speeding
-         * up. d(speed) is smoothed so single packets cannot spike the gain. */
-        if (g_rt.acc > 0) {
-            int32_t dv = d->v_valid ? (v - d->last_v) : 0;
-
-            d->last_v = v;
-            d->v_valid = true;
-
-            d->acc_state += (dv - d->acc_state) >> 2;
-
-            int64_t term = (int64_t)d->acc_state * g_rt.acc / 10;
-
-            if (term > 256) {
-                term = 256;
-            } else if (term < -256) {
-                term = -256;
-            }
-            g += (int32_t)term;
+        /* stopped: the accumulator starts over */
+        if (v < g_rt.idle) {
+            d->acc_px = 0;
         }
 
+        /* count the movement, capped to the trigger so it cannot run away */
+        int32_t cap = g_rt.px > 0 ? g_rt.px : 0;
+        if (d->acc_px < cap) {
+            d->acc_px += (int32_t)(mag * 100u);
+            if (d->acc_px > cap) {
+                d->acc_px = cap;
+            }
+        }
+
+        int32_t g8 = (g_rt.px > 0 && d->acc_px >= g_rt.px) ? g_rt.boost : 100;
+
+        g = (int32_t)((int64_t)g8 * TA_Q8 / 100);
         g = (int32_t)(((int64_t)g * g_rt.mousespeed) / 100);
 
         if (g < 1) {
@@ -493,6 +323,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         if (g_live_g < 1) {
             g_live_g = 1;
         }
+        g_live_acc = d->acc_px;
     }
 
     if (event->code == INPUT_REL_X) {
@@ -564,28 +395,12 @@ static void ta_put_fix2(int32_t v) {
 }
 
 static void ta_print_cfg(void) {
-    ta_puts("center=");
-    ta_put_fix2(g_rt.center);
-    ta_puts(" nline=");
-    ta_put_int(g_rt.nline);
-    for (int i = 0; i < TA_MAX_TL; i++) {
-        ta_puts(" a");
-        ta_put_int(i + 1);
-        ta_puts("=");
-        ta_put_int(g_rt.tl_slope[i]);
-        ta_puts(" m");
-        ta_put_int(i + 1);
-        ta_puts("=");
-        ta_put_fix2(g_rt.tl_mult[i]);
-    }
-    ta_puts(" cslope=");
-    ta_put_int(g_rt.cslope);
-    ta_puts(" curv=");
-    ta_put_fix2(g_rt.curv);
-    ta_puts(" acc=");
-    ta_put_fix2(g_rt.acc);
-    ta_puts(" mult=");
-    ta_put_fix2(g_rt.mult);
+    ta_puts("px=");
+    ta_put_fix2(g_rt.px);
+    ta_puts(" boost=");
+    ta_put_fix2(g_rt.boost);
+    ta_puts(" idle=");
+    ta_put_fix2(g_rt.idle);
     ta_puts(" mousespeed=");
     ta_put_fix2(g_rt.mousespeed);
     ta_puts(" maxdelta=");
@@ -640,24 +455,12 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
 }
 
 static bool ta_set(const char *name, int32_t v) {
-    if (!strcmp(name, "center")) {
-        g_rt.center = v;
-    } else if (!strcmp(name, "nline")) {
-        g_rt.nline = v;
-    } else if (name[0] == 'a' && name[1] >= '1' && name[1] <= '4' && name[2] == '\0') {
-        g_rt.tl_slope[name[1] - '1'] = v;
-    } else if (name[0] == 'm' && name[1] >= '1' && name[1] <= '4' && name[2] == '\0') {
-        g_rt.tl_mult[name[1] - '1'] = v;
-    } else if (!strcmp(name, "tslope")) {
-        g_rt.tslope = v;
-    } else if (!strcmp(name, "cslope")) {
-        g_rt.cslope = v;
-    } else if (!strcmp(name, "curv")) {
-        g_rt.curv = v;
-    } else if (!strcmp(name, "acc")) {
-        g_rt.acc = v;
-    } else if (!strcmp(name, "mult")) {
-        g_rt.mult = v;
+    if (!strcmp(name, "px")) {
+        g_rt.px = v;
+    } else if (!strcmp(name, "boost")) {
+        g_rt.boost = v;
+    } else if (!strcmp(name, "idle")) {
+        g_rt.idle = v;
     } else if (!strcmp(name, "mousespeed")) {
         g_rt.mousespeed = v;
     } else if (!strcmp(name, "maxdelta")) {
@@ -701,6 +504,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_put_fix2(g_live_v);
                 ta_puts(",");
                 ta_put_fix2(g_live_g);
+                ta_puts(",");
+                ta_put_fix2(g_live_acc);
                 ta_puts("\r\n");
             } else if (!strcmp(line, "save")) {
                 g_dirty = false;
@@ -717,10 +522,10 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: center cslope curv acc mult nline a1..a4 m1..m4\r\n");
-                ta_puts("tslope sets the dead band, cslope sets how hard the zone acts\r\n");
-                
-                
+                ta_puts("names: px boost idle mousespeed maxdelta dpi scroll\r\n");
+                ta_puts("px   = counted movement before the boost triggers\r\n");
+                ta_puts("boost= gain applied instantly once px is reached\r\n");
+                ta_puts("idle = speed below which the counter resets\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -737,9 +542,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") || !strcmp(name, "tslope") || !strcmp(name, "cslope") ||
-                    !strcmp(name, "nline") || !strcmp(name, "a1") || !strcmp(name, "a2") ||
-                    !strcmp(name, "a3") || !strcmp(name, "a4")) {
+                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -777,33 +580,21 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
 /* device init                                                         */
 /* ------------------------------------------------------------------ */
 
-#define TA_INST(n)                                                                             \
-    static struct ta_data ta_data_##n;                                                         \
-    static int ta_init_##n(const struct device *dev) {                                         \
-        ARG_UNUSED(dev);                                                                       \
-        g_defaults.nline = 1;                                                                  \
-        g_defaults.tl_slope[0] = 200;                                                          \
-        g_defaults.tl_slope[1] = 300;                                                          \
-        g_defaults.tl_slope[2] = 400;                                                          \
-        g_defaults.tl_slope[3] = 500;                                                          \
-        g_defaults.tl_mult[0] = 100;                                                           \
-        g_defaults.tl_mult[1] = 100;                                                           \
-        g_defaults.tl_mult[2] = 100;                                                           \
-        g_defaults.tl_mult[3] = 100;                                                           \
-        g_defaults.tslope = 200;                                                               \
-        g_defaults.cslope = 100;                                                               \
-        g_defaults.curv = 100;                                                                 \
-        g_defaults.acc = 0;                                                                    \
-        g_defaults.center = 200;                                                               \
-        g_defaults.mult = 100;                                                                 \
-        g_defaults.mousespeed = 100;                                                           \
-        g_defaults.maxdelta = 127;                                                             \
-        g_defaults.dpi = 1200;                                                                 \
-        g_defaults.scroll = 100;                                                               \
-        g_rt = g_defaults;                                                                     \
-        k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                           \
-        return 0;                                                                              \
-    }                                                                                          \
+#define TA_INST(n)                                                                                 \
+    static struct ta_data ta_data_##n;                                                             \
+    static int ta_init_##n(const struct device *dev) {                                             \
+        ARG_UNUSED(dev);                                                                           \
+        g_defaults.px = 2000;                                                                      \
+        g_defaults.boost = 200;                                                                    \
+        g_defaults.idle = 30;                                                                      \
+        g_defaults.mousespeed = 100;                                                               \
+        g_defaults.maxdelta = 127;                                                                 \
+        g_defaults.dpi = 1200;                                                                     \
+        g_defaults.scroll = 100;                                                                   \
+        g_rt = g_defaults;                                                                         \
+        k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
+        return 0;                                                                                  \
+    }                                                                                              \
     DEVICE_DT_INST_DEFINE(n, ta_init_##n, NULL, &ta_data_##n, NULL, POST_KERNEL,                   \
                           CONFIG_KERNEL_INIT_PRIORITY_DEFAULT, &ta_driver_api);
 
