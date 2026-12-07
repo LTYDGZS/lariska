@@ -1,21 +1,22 @@
 /*
- * Windows Pointer Ballistics -- MCU implementation
+ * Mouse input processor -- two independent modes
  *
- * Strictly reproduces SmoothMouseXCurve / SmoothMouseYCurve:
- *   - 5 key points, piecewise-linear interpolation (no continuous fit)
- *   - beyond point 5: linear extrapolation with last-two-points slope
- *   - speed = |(dx,dy)| / dt, dt from hardware cycle counter
- *   - ONE scalar gain applied to the whole vector (never per-axis)
- *   - wmouse=0 -> pure passthrough
+ * MODE A (dmode=0): Windows pointer ballistics reproduction
+ *   - SmoothMouseXCurve / SmoothMouseYCurve, 5 points, piecewise linear
+ *   - extrapolation beyond point 5 with last-two-point slope
+ *   - hardware-timestamped dt, optional EMA (alpha) and lookahead (look)
+ *   - g1/g2 fixed gain per threshold zone
  *
- * Low-speed numerical stability:
- *   - dt clamped to [200us, ...]; long gap treated as 1ms
- *   - speed floored at 1
- *   - gain clamped to [1.0, 64.0]
+ * MODE B (dmode=1): dynamic CPI gear switching
+ *   - instantaneous speed only, NO smoothing at all
+ *   - up to 4 gears, each CPI configurable
+ *   - narrow hysteresis between upshift and downshift
+ *   - HARD switch: the next packet already uses the new CPI
+ *   - never retro-corrects already emitted motion
+ *   - host-side pointer acceleration MUST be off (no stacked curves)
  *
- * Persistence:
- *   - NVS write stalls the CPU, which can drop USB HID reports
- *   - therefore: deferred (8s idle) + 15s cooldown between writes
+ * Persistence: flash writes stall the CPU and can drop USB HID reports,
+ * so saves are deferred 8s and rate-limited to one per 15s.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -36,42 +37,56 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_ONE_Q8 256
+#define DCP_MAX_GEARS 4
 
 /* Windows default ballistics curves (16.16 fixed point) */
 static const int32_t WIN_X[5] = {0, 0x6E15, 0x14000, 0x3DC29, 0x280000};
 static const int32_t WIN_Y[5] = {0, 0x111FD, 0x42400, 0x12FC00, 0x1BBC000};
-
-/* first segment slope (~2.4889): normalises the curve so low speed == 1.0x */
 #define WIN_BASE_SLOPE ((int64_t)70141 * 65536 / 28181)
 
 /* ------------------------------------------------------------------ */
 
 struct ta_rt {
-    int32_t speed;  /* global base multiplier, percent */
-    int32_t scroll; /* wheel multiplier, percent */
-    int32_t dpi;    /* sensor CPI */
-    int32_t wmouse; /* 0=passthrough 1=curve 2=curve+double above wth2 */
-    int32_t wth1;   /* threshold 1, counts/10ms */
-    int32_t wth2;   /* threshold 2, counts/10ms */
-    int32_t waccel; /* extra multiplier, percent */
-    int32_t alpha;  /* speed EMA shift, 0 = no smoothing */
-    int32_t look;   /* lookahead k, percent */
-    int32_t g1;     /* fixed gain in [wth1,wth2), 0 = use curve */
-    int32_t g2;     /* fixed gain in [wth2,inf), 0 = use curve */
+    /* shared */
+    int32_t speed;
+    int32_t scroll;
+    int32_t dpi;
+    int32_t dmode; /* 0 = curve mode, 1 = dynamic CPI gear mode */
+
+    /* mode A */
+    int32_t wmouse;
+    int32_t wth1;
+    int32_t wth2;
+    int32_t waccel;
+    int32_t alpha;
+    int32_t look;
+    int32_t g1;
+    int32_t g2;
+
+    /* mode B */
+    int32_t gears;
+    int32_t cpi[4];
+    int32_t dup[3]; /* upshift thresholds, 0.01 counts/ms */
+    int32_t chyst;  /* hysteresis width, 0.01 counts/ms */
+    int32_t cvmin;  /* low-speed gate, 0.01 counts/ms */
+
+    int32_t cur_gear; /* runtime state, persisted so reboots keep the gear */
 };
 
 static struct ta_rt g_rt = {
-    .speed = 100, .scroll = 100, .dpi = 1200, .wmouse = 1,
-    .wth1 = 6, .wth2 = 10, .waccel = 100,
+    .speed = 100, .scroll = 100, .dpi = 1200, .dmode = 0,
+    .wmouse = 1, .wth1 = 6, .wth2 = 10, .waccel = 100,
     .alpha = 0, .look = 0, .g1 = 0, .g2 = 0,
+    .gears = 3, .cpi = {800, 1200, 1600, 2000}, .dup = {200, 600, 1200},
+    .chyst = 50, .cvmin = 30, .cur_gear = 0,
 };
 
 static struct ta_rt g_defaults;
-
 static int64_t g_last_save_ms;
 static bool g_dirty;
+static int32_t g_applied_cpi = -1;
 
-/* referenced by btn_remap.c; keymap uses &mkp so it is unused at runtime */
+/* referenced by btn_remap.c; keymap uses &mkp so unused at runtime */
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
 /* ------------------------------------------------------------------ */
@@ -112,15 +127,15 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
 
     if (settings_name_steq(name, "rt", &next) && !next) {
         if (len != sizeof(struct ta_rt)) {
-            return -EINVAL;
+            return -EINVAL; /* struct changed -> keep defaults */
         }
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        /* only reject obviously uninitialised data; values otherwise unlimited */
         if (g_rt.speed <= 0 || g_rt.scroll <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000) {
             g_rt = g_defaults;
         }
+        g_applied_cpi = -1;
         return 0;
     }
     return -ENOENT;
@@ -129,23 +144,40 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
 SETTINGS_STATIC_HANDLER_DEFINE(ta_cfg, "ta", NULL, ta_settings_load_cb, NULL, NULL);
 
 /* ------------------------------------------------------------------ */
-/* DPI                                                                 */
+/* sensor helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-static bool ta_apply_dpi(void) {
-    const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(mou0));
+static const struct device *ta_mouse(void) { return DEVICE_DT_GET(DT_NODELABEL(mou0)); }
+
+static bool ta_write_cpi(int32_t cpi) {
+    const struct device *dev = ta_mouse();
 
     if (!dev || !device_is_ready(dev)) {
         return false;
     }
+    if (cpi == g_applied_cpi) {
+        return true;
+    }
 
-    struct sensor_value v = {.val1 = (int32_t)g_rt.dpi, .val2 = 0};
-    return sensor_attr_set(dev, SENSOR_CHAN_ALL, (enum sensor_attribute)PAW3395_ATTR_CPI, &v) == 0;
+    struct sensor_value v = {.val1 = cpi, .val2 = 0};
+    if (sensor_attr_set(dev, SENSOR_CHAN_ALL, (enum sensor_attribute)PAW3395_ATTR_CPI, &v) == 0) {
+        g_applied_cpi = cpi;
+        return true;
+    }
+    return false;
 }
 
 static void ta_dpi_work_handler(struct k_work *work) {
     ARG_UNUSED(work);
-    ta_apply_dpi();
+    if (g_rt.dmode == 1) {
+        int32_t g = g_rt.cur_gear;
+        if (g < 0 || g >= DCP_MAX_GEARS) {
+            g = 0;
+        }
+        ta_write_cpi(g_rt.cpi[g]);
+    } else {
+        ta_write_cpi(g_rt.dpi);
+    }
 }
 
 static K_WORK_DELAYABLE_DEFINE(ta_dpi_work, ta_dpi_work_handler);
@@ -174,7 +206,7 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* ballistics                                                          */
+/* mode A: windows ballistics                                          */
 /* ------------------------------------------------------------------ */
 
 static int64_t ta_win_interp(int64_t x) {
@@ -218,7 +250,7 @@ static int32_t ta_ballistics_q8(int32_t v10) {
     return (int32_t)g;
 }
 
-static int32_t ta_total_gain_q8(int32_t v10) {
+static int32_t ta_curve_gain_q8(int32_t v10) {
     int32_t g = TA_ONE_Q8;
 
     if (g_rt.wmouse != 0 && v10 >= g_rt.wth1) {
@@ -236,11 +268,48 @@ static int32_t ta_total_gain_q8(int32_t v10) {
 
     g = (int32_t)(((int64_t)g * g_rt.waccel) / 100);
     g = (int32_t)(((int64_t)g * g_rt.speed) / 100);
-
     if (g < 1) {
         g = 1;
     }
     return g;
+}
+
+/* ------------------------------------------------------------------ */
+/* mode B: dynamic CPI gear selection                                  */
+/* ------------------------------------------------------------------ */
+
+/* v01 = instantaneous speed in 0.01 counts/ms */
+static int32_t ta_gear_for(int32_t v01, int32_t cur) {
+    int32_t gears = g_rt.gears;
+    int32_t next = cur;
+
+    if (gears < 1) {
+        gears = 1;
+    } else if (gears > DCP_MAX_GEARS) {
+        gears = DCP_MAX_GEARS;
+    }
+    if (next < 0) {
+        next = 0;
+    } else if (next > gears - 1) {
+        next = gears - 1;
+    }
+
+    /* low-speed gate: no decision below cvmin */
+    if (v01 < g_rt.cvmin) {
+        return next;
+    }
+
+    /* upshift, hard, possibly several gears */
+    while (next < gears - 1 && v01 >= g_rt.dup[next]) {
+        next++;
+    }
+
+    /* downshift at dup[i] - chyst (narrow hysteresis band) */
+    while (next > 0 && v01 <= (g_rt.dup[next - 1] - g_rt.chyst)) {
+        next--;
+    }
+
+    return next;
 }
 
 /* ------------------------------------------------------------------ */
@@ -290,6 +359,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
+    /* wheel scaling is common to both modes */
     if (event->code == INPUT_REL_WHEEL || event->code == INPUT_REL_HWHEEL) {
         int32_t v = event->value;
 
@@ -313,7 +383,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
         d->last_y = event->value;
     }
 
-    /* hardware cycle counter -> dt */
+    /* exact dt from hardware cycle counter */
     uint32_t now = k_cycle_get_32();
     uint32_t delta = now - d->last_cyc;
     d->last_cyc = now;
@@ -329,19 +399,40 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     int32_t b = d->last_y;
     uint32_t mag = ta_isqrt((uint32_t)(a * a) + (uint32_t)(b * b));
 
-    int32_t v_inst = (int32_t)(((uint64_t)mag * 10000u) / dt_us);
+    if (mag == 0) {
+        return ZMK_INPUT_PROC_CONTINUE;
+    }
+
+    int32_t v01 = (int32_t)(((uint64_t)mag * 100000u) / dt_us); /* 0.01 counts/ms */
+
+    if (g_rt.dmode == 1) {
+        /* ---- dynamic CPI: hard switch, future motion only ---- */
+        int32_t next = ta_gear_for(v01, g_rt.cur_gear);
+        if (next != g_rt.cur_gear) {
+            g_rt.cur_gear = next;
+            int32_t cpi = g_rt.cpi[next];
+            /* mode B has no software gain; the sensor itself changes */
+            ta_write_cpi(cpi);
+            ta_save_deferred();
+        }
+        return ZMK_INPUT_PROC_CONTINUE;
+    }
+
+    /* ---- curve mode ---- */
+    int32_t v_inst = v01 / 10; /* 0.01 counts/ms -> counts/10ms */
     if (v_inst < 1) {
         v_inst = 1;
-    }
-    if (v_inst > 100000) {
-        v_inst = 100000;
     }
 
     int32_t v_ema;
     if (g_rt.alpha <= 0 || !d->has_prev) {
         v_ema = v_inst;
     } else {
-        v_ema = d->v_ema + ((v_inst - d->v_ema) >> g_rt.alpha);
+        int32_t sh = g_rt.alpha;
+        if (sh > 8) {
+            sh = 8;
+        }
+        v_ema = d->v_ema + ((v_inst - d->v_ema) >> sh);
         if (v_ema < 1) {
             v_ema = 1;
         }
@@ -364,7 +455,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
     d->v_ema = v_ema;
     d->has_prev = true;
 
-    int32_t g = ta_total_gain_q8(v_used);
+    int32_t g = ta_curve_gain_q8(v_used);
 
     if (event->code == INPUT_REL_X) {
         event->value = (int16_t)ta_scale(event->value, g, &d->rem_x);
@@ -420,7 +511,9 @@ static void ta_put_int(int32_t v) {
 }
 
 static void ta_print_cfg(void) {
-    ta_puts("wmouse=");
+    ta_puts("dmode=");
+    ta_put_int(g_rt.dmode);
+    ta_puts(" wmouse=");
     ta_put_int(g_rt.wmouse);
     ta_puts(" wth1=");
     ta_put_int(g_rt.wth1);
@@ -443,10 +536,37 @@ static void ta_print_cfg(void) {
     ta_puts(" dpi=");
     ta_put_int(g_rt.dpi);
     ta_puts("\r\n");
+    ta_puts("gears=");
+    ta_put_int(g_rt.gears);
+    ta_puts(" cpi0=");
+    ta_put_int(g_rt.cpi[0]);
+    ta_puts(" cpi1=");
+    ta_put_int(g_rt.cpi[1]);
+    ta_puts(" cpi2=");
+    ta_put_int(g_rt.cpi[2]);
+    ta_puts(" cpi3=");
+    ta_put_int(g_rt.cpi[3]);
+    ta_puts(" dup1=");
+    ta_put_int(g_rt.dup[0]);
+    ta_puts(" dup2=");
+    ta_put_int(g_rt.dup[1]);
+    ta_puts(" dup3=");
+    ta_put_int(g_rt.dup[2]);
+    ta_puts(" chyst=");
+    ta_put_int(g_rt.chyst);
+    ta_puts(" cvmin=");
+    ta_put_int(g_rt.cvmin);
+    ta_puts(" cgear=");
+    ta_put_int(g_rt.cur_gear);
+    ta_puts("\r\n");
 }
 
 static bool ta_set(const char *name, int32_t v) {
-    if (!strcmp(name, "wmouse")) {
+    if (!strcmp(name, "dmode")) {
+        g_rt.dmode = v;
+        g_applied_cpi = -1;
+        ta_dpi_work_handler(NULL);
+    } else if (!strcmp(name, "wmouse")) {
         g_rt.wmouse = v;
     } else if (!strcmp(name, "wth1")) {
         g_rt.wth1 = v;
@@ -467,10 +587,39 @@ static bool ta_set(const char *name, int32_t v) {
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
     } else if (!strcmp(name, "dpi")) {
-        if (v != g_rt.dpi) {
-            g_rt.dpi = v;
-            ta_apply_dpi();
+        g_rt.dpi = v;
+        if (g_rt.dmode == 0) {
+            ta_write_cpi(v);
         }
+    } else if (!strcmp(name, "gears")) {
+        g_rt.gears = v;
+    } else if (!strcmp(name, "cpi0")) {
+        g_rt.cpi[0] = v;
+    } else if (!strcmp(name, "cpi1")) {
+        g_rt.cpi[1] = v;
+    } else if (!strcmp(name, "cpi2")) {
+        g_rt.cpi[2] = v;
+    } else if (!strcmp(name, "cpi3")) {
+        g_rt.cpi[3] = v;
+    } else if (!strcmp(name, "dup1")) {
+        g_rt.dup[0] = v;
+    } else if (!strcmp(name, "dup2")) {
+        g_rt.dup[1] = v;
+    } else if (!strcmp(name, "dup3")) {
+        g_rt.dup[2] = v;
+    } else if (!strcmp(name, "chyst")) {
+        g_rt.chyst = v;
+    } else if (!strcmp(name, "cvmin")) {
+        g_rt.cvmin = v;
+    } else if (!strcmp(name, "cgear")) {
+        g_rt.cur_gear = v;
+        int32_t gg = v;
+        if (gg < 0) {
+            gg = 0;
+        } else if (gg >= DCP_MAX_GEARS) {
+            gg = DCP_MAX_GEARS - 1;
+        }
+        ta_write_cpi(g_rt.cpi[gg]);
     } else {
         return false;
     }
@@ -507,20 +656,20 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("saved\r\n");
             } else if (!strcmp(line, "reset")) {
                 g_rt = g_defaults;
-                ta_apply_dpi();
+                g_applied_cpi = -1;
+                ta_dpi_work_handler(NULL);
                 g_dirty = false;
                 g_last_save_ms = k_uptime_get();
                 ta_save_now();
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: wmouse wth1 wth2 waccel alpha look g1 g2 speed scroll dpi\r\n");
-                ta_puts("v unit: counts/10ms  (1 counts/10ms = 100 counts/s)\r\n");
-                ta_puts("wmouse: 0=off 1=on 2=on+double above wth2\r\n");
-                ta_puts("alpha: 0=no smoothing, else EMA shift (lag ~ 2^alpha packets)\r\n");
-                ta_puts("look: lookahead percent, v_used = v + look*(v-v_prev)/100\r\n");
-                ta_puts("g1: fixed gain percent in [wth1,wth2), 0 = use curve\r\n");
-                ta_puts("g2: fixed gain percent in [wth2,inf), 0 = use curve\r\n");
+                ta_puts("curve mode: wmouse wth1 wth2 waccel alpha look g1 g2\r\n");
+                ta_puts("gear  mode: gears cpi0..cpi3 dup1..dup3 chyst cvmin cgear\r\n");
+                ta_puts("shared:     dmode speed scroll dpi\r\n");
+                ta_puts("dmode: 0=windows curve, 1=dynamic cpi gear switch\r\n");
+                ta_puts("gear units: 0.01 counts/ms (dup1=200 -> 2.00 counts/ms)\r\n");
+                ta_puts("host side: 'enhance pointer precision' MUST be OFF\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -573,6 +722,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.speed = 100;                                                                    \
         g_defaults.scroll = 100;                                                                   \
         g_defaults.dpi = 1200;                                                                     \
+        g_defaults.dmode = 0;                                                                      \
         g_defaults.wmouse = 1;                                                                     \
         g_defaults.wth1 = 6;                                                                       \
         g_defaults.wth2 = 10;                                                                      \
@@ -581,6 +731,17 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.look = 0;                                                                       \
         g_defaults.g1 = 0;                                                                         \
         g_defaults.g2 = 0;                                                                         \
+        g_defaults.gears = 3;                                                                      \
+        g_defaults.cpi[0] = 800;                                                                   \
+        g_defaults.cpi[1] = 1200;                                                                  \
+        g_defaults.cpi[2] = 1600;                                                                  \
+        g_defaults.cpi[3] = 2000;                                                                  \
+        g_defaults.dup[0] = 200;                                                                   \
+        g_defaults.dup[1] = 600;                                                                   \
+        g_defaults.dup[2] = 1200;                                                                  \
+        g_defaults.chyst = 50;                                                                     \
+        g_defaults.cvmin = 30;                                                                     \
+        g_defaults.cur_gear = 0;                                                                   \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
