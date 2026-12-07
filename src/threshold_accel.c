@@ -640,15 +640,15 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
     static struct ta_data ta_data_##n;                                                             \
     static int ta_init_##n(const struct device *dev) {                                             \
         ARG_UNUSED(dev);                                                                           \
-        g_defaults.nline = 1;
-        g_defaults.tl_slope[0] = 200;
-        g_defaults.tl_slope[1] = 300;
-        g_defaults.tl_slope[2] = 400;
-        g_defaults.tl_slope[3] = 500;
-        g_defaults.tl_mult[0] = 100;
-        g_defaults.tl_mult[1] = 100;
-        g_defaults.tl_mult[2] = 100;
-        g_defaults.tl_mult[3] = 100;
+        g_defaults.nline = 1;                                                                  \
+        g_defaults.tl_slope[0] = 200;                                                          \
+        g_defaults.tl_slope[1] = 300;                                                          \
+        g_defaults.tl_slope[2] = 400;                                                          \
+        g_defaults.tl_slope[3] = 500;                                                          \
+        g_defaults.tl_mult[0] = 100;                                                           \
+        g_defaults.tl_mult[1] = 100;                                                           \
+        g_defaults.tl_mult[2] = 100;                                                           \
+        g_defaults.tl_mult[3] = 100;                                                           \
         g_defaults.tslope = 200;                                                                   \
         g_defaults.cslope = 100;                                                                   \
         g_defaults.center = 200;                                                                   \
