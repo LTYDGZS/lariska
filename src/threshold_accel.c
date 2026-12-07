@@ -1,24 +1,24 @@
 /*
- * Mouse input processor -- accumulated pixel threshold
+ * Mouse input processor -- pixel-threshold acceleration levels
  *
- * The pointer moves 1:1 until the mouse has travelled `px` counts since it
- * last started moving. The instant that amount is reached the gain jumps to
- * `boost` (a step, not a ramp). Stopping resets the accumulator, so the next
- * movement has to build up again.
+ * Behaviour
+ *   While the mouse has travelled less than level 1 it moves at 1:1.
+ *   Reaching a level's pixel count fires that level. Crossing into a level
+ *   jumps the gain straight to its "sensitive" value, then the
+ *   gain eases over to its "smooth" value with a one-pole
+ *   follower. Stopping resets the counter and the level.
  *
- *   counted pixels < px     -> x1.00  (plain 1:1)
- *   counted pixels >= px    -> x boost (instant)
- *   speed < idle            -> accumulator resets to 0
+ *   acc adds a speed-derivative term: extra punch only while the hand is
+ *   actually speeding up, so a steady flick does not stay boosted.
  *
- * Speed comes from a hardware cycle-counter timestamp:
- *   v = sqrt(dx^2 + dy^2) / dt      [unit: 0.01 counts/ms]
+ * Units
+ *   speed    : 0.01 counts/ms, from a hardware cycle-counter timestamp
+ *   pixels   : 0.01 counts (1200 dpi -> 1 count ~ 1 pixel)
+ *   gains    : 100 = 1.00x
  *
- * maxdelta caps the per-report delta so a big boost cannot flood the OS.
- * The excess stays in the remainder, so no motion is lost.
- *
- * All tunables are hundredths fixed point; the console accepts decimals.
- * Saves are deferred 8s and limited to one per 15s because a flash write
- * stalls the CPU and can drop USB HID reports.
+ * maxdelta caps the per-report delta so a large gain cannot flood the OS; the
+ * excess stays in the remainder. Saves are deferred 8s and limited to one per
+ * 15s because a flash write stalls the CPU and can drop USB HID reports.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -38,21 +38,28 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_Q8 256
+#define TA_MAX_LV 4
 
 struct ta_rt {
-    int32_t px;         /* counted movement needed to trigger, 100 = 1 count */
-    int32_t boost;      /* gain after the trigger, 100 = 1.00x */
-    int32_t idle;       /* below this speed the accumulator resets, 0.01 c/ms */
-    int32_t mousespeed; /* plain global multiplier, 100 = 1.00x */
-    int32_t maxdelta;   /* per-report delta cap */
+    int32_t nlevel;              /* active levels, 0..TA_MAX_LV */
+    int32_t lx[TA_MAX_LV];       /* pixel threshold, 100 = 1 count */
+    int32_t ls[TA_MAX_LV];       /* sensitive gain, 100 = 1.00x */
+    int32_t lm[TA_MAX_LV];       /* smooth gain, 100 = 1.00x */
+    int32_t acc;                 /* speed-derivative boost, 0 = off */
+    int32_t idle;                /* below this speed the counter resets */
+    int32_t mousespeed;          /* plain global multiplier */
+    int32_t maxdelta;            /* per-report delta cap */
     int32_t dpi;
     int32_t scroll;
 };
 
 static struct ta_rt g_rt = {
-    .px = 2000,    /* 20 counts */
-    .boost = 200,  /* x2.00 */
-    .idle = 30,    /* 0.30 counts/ms */
+    .nlevel = 2,
+    .lx = {800, 2000, 4000, 8000},
+    .ls = {150, 250, 300, 400},
+    .lm = {120, 200, 250, 300},
+    .acc = 0,
+    .idle = 30,
     .mousespeed = 100,
     .maxdelta = 127,
     .dpi = 1200,
@@ -112,8 +119,8 @@ static int ta_settings_load_cb(const char *name, size_t len, settings_read_cb re
         if (read_cb(cb_arg, &g_rt, sizeof(g_rt)) < 0) {
             return -EIO;
         }
-        if (g_rt.px < 0 || g_rt.boost <= 0 || g_rt.idle < 0 || g_rt.mousespeed <= 0 ||
-            g_rt.dpi <= 0 || g_rt.dpi > 40000 || g_rt.scroll <= 0) {
+        if (g_rt.nlevel < 0 || g_rt.nlevel > TA_MAX_LV || g_rt.idle < 0 ||
+            g_rt.mousespeed <= 0 || g_rt.dpi <= 0 || g_rt.dpi > 40000 || g_rt.scroll <= 0) {
             g_rt = g_defaults;
         }
         g_applied_cpi = -1;
@@ -189,8 +196,36 @@ struct ta_data {
     uint32_t last_cyc;
     int32_t last_gain;
     bool gain_valid;
-    int32_t acc_px; /* counted movement since the last stop, 100 = 1 count */
+    int32_t acc_px;   /* counted movement since the last stop, 100 = 1 count */
+    int32_t g_cur;    /* smoothed gain, Q8 */
+    int32_t lvl_prev; /* level that was active last packet */
+    int32_t last_v;
+    int32_t acc_state;
+    bool v_valid;
 };
+
+static int ta_clamp_levels(void) {
+    int n = g_rt.nlevel;
+
+    if (n < 0) {
+        n = 0;
+    } else if (n > TA_MAX_LV) {
+        n = TA_MAX_LV;
+    }
+    return n;
+}
+
+static int ta_pick_level(int32_t px) {
+    int n = ta_clamp_levels();
+    int lv = -1;
+
+    for (int i = 0; i < n; i++) {
+        if (px >= g_rt.lx[i]) {
+            lv = i;
+        }
+    }
+    return lv;
+}
 
 static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
     int32_t lim = g_rt.maxdelta;
@@ -289,32 +324,72 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             v = 0;
         }
 
-        /* stopped: the accumulator starts over */
+        /* stopped: counter and level restart */
         if (v < g_rt.idle) {
             d->acc_px = 0;
+            d->lvl_prev = -1;
         }
 
-        /* count the movement, capped to the trigger so it cannot run away */
-        int32_t cap = g_rt.px > 0 ? g_rt.px : 0;
+        /* count the movement, clamped at the last active level */
+        int n = ta_clamp_levels();
+        int32_t cap = (n > 0) ? g_rt.lx[n - 1] : 0;
         if (d->acc_px < cap) {
-            d->acc_px += (int32_t)(mag * 100u);
+            d->acc_px += mag * 100;
             if (d->acc_px > cap) {
                 d->acc_px = cap;
             }
         }
 
-        int32_t g8 = (g_rt.px > 0 && d->acc_px >= g_rt.px) ? g_rt.boost : 100;
+        int lv = ta_pick_level(d->acc_px);
+        int32_t sens = (lv >= 0) ? g_rt.ls[lv] : 100;
+        int32_t smooth = (lv >= 0) ? g_rt.lm[lv] : 100;
 
-        g = (int32_t)((int64_t)g8 * TA_Q8 / 100);
-        g = (int32_t)(((int64_t)g * g_rt.mousespeed) / 100);
-
-        if (g < 1) {
-            g = 1;
+        if (sens < 1) {
+            sens = 1;
         }
-        if (g > 98304) {
-            g = 98304; /* 384x */
+        if (smooth < 1) {
+            smooth = 1;
         }
 
+        if (lv > d->lvl_prev) {
+            /* crossed into a new level: jump straight to the sensitive gain */
+            d->g_cur = (int32_t)((int64_t)sens * TA_Q8 / 100);
+        } else {
+            int32_t target = (int32_t)((int64_t)smooth * TA_Q8 / 100);
+            d->g_cur += (target - d->g_cur) >> 4;
+        }
+        d->lvl_prev = lv;
+
+        int32_t gq = d->g_cur;
+
+        /* speed-derivative term: extra punch only while speeding up */
+        if (g_rt.acc > 0) {
+            int32_t dv = d->v_valid ? (v - d->last_v) : 0;
+
+            d->last_v = v;
+            d->v_valid = true;
+            d->acc_state += (dv - d->acc_state) >> 2;
+
+            int64_t term = (int64_t)d->acc_state * g_rt.acc / 10;
+
+            if (term > 256) {
+                term = 256;
+            } else if (term < -256) {
+                term = -256;
+            }
+            gq += (int32_t)term;
+        }
+
+        gq = (int32_t)(((int64_t)gq * g_rt.mousespeed) / 100);
+
+        if (gq < 1) {
+            gq = 1;
+        }
+        if (gq > 98304) {
+            gq = 98304; /* 384x */
+        }
+
+        g = gq;
         d->last_gain = g;
         d->gain_valid = true;
 
@@ -395,10 +470,24 @@ static void ta_put_fix2(int32_t v) {
 }
 
 static void ta_print_cfg(void) {
-    ta_puts("px=");
-    ta_put_fix2(g_rt.px);
-    ta_puts(" boost=");
-    ta_put_fix2(g_rt.boost);
+    ta_puts("nlevel=");
+    ta_put_int(g_rt.nlevel);
+    for (int i = 0; i < TA_MAX_LV; i++) {
+        ta_puts(" x");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.lx[i]);
+        ta_puts(" s");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.ls[i]);
+        ta_puts(" m");
+        ta_put_int(i + 1);
+        ta_puts("=");
+        ta_put_fix2(g_rt.lm[i]);
+    }
+    ta_puts(" acc=");
+    ta_put_fix2(g_rt.acc);
     ta_puts(" idle=");
     ta_put_fix2(g_rt.idle);
     ta_puts(" mousespeed=");
@@ -454,11 +543,21 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
     return true;
 }
 
+static int ta_index(const char *name) {
+    /* x1..x4 / s1..s4 / m1..m4 */
+    if (name[1] < '1' || name[1] > '4' || name[2] != '\0') {
+        return -1;
+    }
+    return name[1] - '1';
+}
+
 static bool ta_set(const char *name, int32_t v) {
-    if (!strcmp(name, "px")) {
-        g_rt.px = v;
-    } else if (!strcmp(name, "boost")) {
-        g_rt.boost = v;
+    int idx;
+
+    if (!strcmp(name, "nlevel")) {
+        g_rt.nlevel = v;
+    } else if (!strcmp(name, "acc")) {
+        g_rt.acc = v;
     } else if (!strcmp(name, "idle")) {
         g_rt.idle = v;
     } else if (!strcmp(name, "mousespeed")) {
@@ -470,6 +569,12 @@ static bool ta_set(const char *name, int32_t v) {
         ta_write_cpi(v);
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
+    } else if (name[0] == 'x' && (idx = ta_index(name)) >= 0) {
+        g_rt.lx[idx] = v;
+    } else if (name[0] == 's' && (idx = ta_index(name)) >= 0) {
+        g_rt.ls[idx] = v;
+    } else if (name[0] == 'm' && (idx = ta_index(name)) >= 0) {
+        g_rt.lm[idx] = v;
     } else {
         return false;
     }
@@ -522,10 +627,9 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
                 ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: px boost idle mousespeed maxdelta dpi scroll\r\n");
-                ta_puts("px   = counted movement before the boost triggers\r\n");
-                ta_puts("boost= gain applied instantly once px is reached\r\n");
-                ta_puts("idle = speed below which the counter resets\r\n");
+                ta_puts("names: nlevel x1..x4 s1..s4 m1..m4 acc idle\r\n");
+                ta_puts("       mousespeed maxdelta dpi scroll\r\n");
+                ta_puts("x = pixel threshold, s = sensitive gain, m = smooth gain\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -542,7 +646,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                     continue;
                 }
 
-                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi")) {
+                if (!strcmp(name, "maxdelta") || !strcmp(name, "dpi") ||
+                    !strcmp(name, "nlevel")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -584,8 +689,20 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
     static struct ta_data ta_data_##n;                                                             \
     static int ta_init_##n(const struct device *dev) {                                             \
         ARG_UNUSED(dev);                                                                           \
-        g_defaults.px = 2000;                                                                      \
-        g_defaults.boost = 200;                                                                    \
+        g_defaults.nlevel = 2;                                                                     \
+        g_defaults.lx[0] = 800;                                                                    \
+        g_defaults.lx[1] = 2000;                                                                   \
+        g_defaults.lx[2] = 4000;                                                                   \
+        g_defaults.lx[3] = 8000;                                                                   \
+        g_defaults.ls[0] = 150;                                                                    \
+        g_defaults.ls[1] = 250;                                                                    \
+        g_defaults.ls[2] = 300;                                                                    \
+        g_defaults.ls[3] = 400;                                                                    \
+        g_defaults.lm[0] = 120;                                                                    \
+        g_defaults.lm[1] = 200;                                                                    \
+        g_defaults.lm[2] = 250;                                                                    \
+        g_defaults.lm[3] = 300;                                                                    \
+        g_defaults.acc = 0;                                                                        \
         g_defaults.idle = 30;                                                                      \
         g_defaults.mousespeed = 100;                                                               \
         g_defaults.maxdelta = 127;                                                                 \
