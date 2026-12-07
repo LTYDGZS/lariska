@@ -1,30 +1,38 @@
 /*
- * Mouse input processor -- 5-stage cascading speed thresholds
+ * Mouse input processor -- 3-stage speed thresholds + smoothed gain follower
  *
  * Speed per packet from a hardware cycle-counter timestamp:
  *   v = sqrt(dx^2 + dy^2) / dt      [unit: 0.01 counts/ms]
  *
- * Up to 5 stages, each with its own threshold and its own absolute gain:
+ * Stage gain (pure function of speed):
+ *   v <  t1            -> x1.00
+ *   t1 <= v < t2       -> k1
+ *   t2 <= v < t3       -> k2
+ *   v >= t3            -> k3
  *
- *   v <  th1            -> x1.00            (always 1:1 below the first)
- *   th1 <= v < th2      -> k1
- *   th2 <= v < th3      -> k2
- *   th3 <= v < th4      -> k3
- *   th4 <= v < th5      -> k4
- *   v >= th5            -> k5
+ * ramp = 1 interpolates linearly between the control points so the change is
+ * continuous rather than a jump.
  *
- *   final = stage_gain * mouseaccel * mousespeed
+ * The stage gain then goes through a one-pole (first-order IIR) follower:
+ *   cur += (stage - cur) >> softup     when rising
+ *   cur += (stage - cur) >> softdown   when falling
+ * softup / softdown are plain "softness" numbers: 0 = instant, higher = the
+ * change happens more slowly. Splitting them gives an asymmetric feel
+ * (fast attack, longer release = glide).
  *
- * ramp = 0 : hard steps
- * ramp = 1 : linear interpolation between consecutive stage points, so the
- *            acceleration builds up while moving and is actually felt.
+ * mouseaccel and mousespeed are applied AFTER the follower: they are plain
+ * global multipliers and must not be smoothed by it.
  *
- * X and Y of one poll cycle share one dt and one gain, otherwise the second
- * axis would get a hugely overestimated speed and run faster than the first.
+ * X and Y of one poll share one dt and one gain, otherwise the second axis
+ * would get a hugely overestimated speed and run faster than the first.
+ *
+ * maxdelta caps the per-report delta so a big gain cannot flood the OS
+ * (which can make the Windows shell stutter). The excess stays in the
+ * remainder, so no motion is lost.
  *
  * All tunables are hundredths fixed point; the console accepts decimals.
- * Persistence: saves are deferred 8s and limited to one per 15s because a
- * flash write stalls the CPU and can drop USB HID reports.
+ * Saves are deferred 8s and limited to one per 15s because a flash write
+ * stalls the CPU and can drop USB HID reports.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_threshold_accel
@@ -44,41 +52,43 @@
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #define TA_Q8 256
-#define TA_MAX_ST 5
+#define TA_MAX_ST 3
 
 struct ta_rt {
     int32_t mousespeed; /* 100 = 1.00x */
     int32_t mouseaccel; /* 100 = 1.00x */
-    int32_t nstage;     /* active stages 1..5 */
+    int32_t nstage;     /* 1..3 */
     int32_t th[TA_MAX_ST];
     int32_t kg[TA_MAX_ST];
     int32_t ramp;
+    int32_t softup;   /* rising smoothing: 0 = instant */
+    int32_t softdown; /* falling smoothing: 0 = instant */
+    int32_t maxdelta;
     int32_t dpi;
     int32_t scroll;
-    int32_t maxdelta; /* per-report delta cap, keeps the OS shell happy */
-    int32_t sym;      /* gain follower shift: 0 = instant, 1..8 = symmetric lag */
 };
 
 static struct ta_rt g_rt = {
     .mousespeed = 100,
     .mouseaccel = 100,
-    .nstage = 5,
-    .th = {50, 200, 600, 1400, 3000},  /* 0.5 / 2 / 6 / 14 / 30 counts/ms */
-    .kg = {100, 200, 200, 400, 600},   /* x1.00 x2.00 x2.00 x4.00 x6.00 */
+    .nstage = 3,
+    .th = {50, 400, 1200},   /* 0.5 / 4.0 / 12.0 counts/ms */
+    .kg = {200, 250, 400},   /* x2.00 x2.50 x4.00 */
     .ramp = 1,
+    .softup = 2,
+    .softdown = 1,           /* quicker release: less glide */
+    .maxdelta = 127,
     .dpi = 1200,
     .scroll = 100,
-    .maxdelta = 127,
-    .sym = 2,
 };
 
 static struct ta_rt g_defaults;
 static int64_t g_last_save_ms;
 static bool g_dirty;
 static int32_t g_applied_cpi = -1;
-static int32_t g_cur_gain_q8 = TA_Q8; /* follower state, symmetric up/down */
-static int32_t g_live_v = 0;          /* last speed, 0.01 counts/ms */
-static int32_t g_live_g = 100;        /* last effective gain, 0.01x */
+static int32_t g_cur_gain_q8 = TA_Q8;
+static int32_t g_live_v;
+static int32_t g_live_g = 100;
 
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
@@ -190,10 +200,9 @@ static uint32_t ta_isqrt(uint32_t v) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 5-stage gain                                                        */
+/* stage gain (no global multipliers here)                             */
 /* ------------------------------------------------------------------ */
 
-/* stage index for speed v: 0 = below th[0], i = between th[i-1] and th[i] */
 static int ta_stage_of(int32_t v) {
     int n = g_rt.nstage;
     int i = 0;
@@ -207,14 +216,10 @@ static int ta_stage_of(int32_t v) {
     while (i < n && v >= g_rt.th[i]) {
         i++;
     }
-    /* i == 0 -> below first threshold; i >= 1 -> stage i (gain kg[i-1]) */
-    if (i > n) {
-        i = n;
-    }
     return i;
 }
 
-static int32_t ta_gain_q8(int32_t v) {
+static int32_t ta_stage_gain_q8(int32_t v) {
     int n = g_rt.nstage;
     int st;
     int64_t g;
@@ -225,17 +230,16 @@ static int32_t ta_gain_q8(int32_t v) {
         n = TA_MAX_ST;
     }
 
-    st = ta_stage_of(v); /* 0..n : how many thresholds have been passed */
+    st = ta_stage_of(v);
 
     if (g_rt.ramp == 0) {
         g = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
     } else {
-        /* control points: P0=(0,1.00) ; Pi=(th[i-1], kg[i-1]) */
         int32_t x0 = (st == 0) ? 0 : g_rt.th[st - 1];
         int64_t g0 = (st == 0) ? TA_Q8 : (int64_t)g_rt.kg[st - 1] * TA_Q8 / 100;
 
         if (st >= n) {
-            g = g0; /* top stage holds its gain */
+            g = g0;
         } else {
             int32_t x1 = g_rt.th[st];
             int64_t g1 = (int64_t)g_rt.kg[st] * TA_Q8 / 100;
@@ -253,9 +257,6 @@ static int32_t ta_gain_q8(int32_t v) {
             }
         }
     }
-
-    g = g * g_rt.mouseaccel / 100;
-    g = g * g_rt.mousespeed / 100;
 
     if (g < 1) {
         g = 1;
@@ -301,10 +302,6 @@ static int32_t ta_scale(int32_t val, int32_t g, int32_t *rem) {
     int32_t out = (int32_t)(num / TA_Q8);
     *rem = (int32_t)(num - (int64_t)out * TA_Q8);
 
-    /* Cap the per-report delta. A real mouse never reports more than ~127
-     * counts per packet; letting an amplified 6x move push huge deltas
-     * floods the OS and can make the shell (Explorer) stutter or drop
-     * input. Excess is kept in the remainder so motion is not lost. */
     if (out > lim) {
         *rem += (int32_t)(((int64_t)(out - lim)) * TA_Q8);
         out = lim;
@@ -357,8 +354,7 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
     int32_t g;
 
-    /* one poll cycle: both axes share dt and gain, otherwise Y would see a
-     * near-zero dt and get a much larger gain than X */
+    /* one poll cycle shares dt and gain between both axes */
     if (dt_us < 250 && d->gain_valid) {
         g = d->last_gain;
     } else {
@@ -383,20 +379,29 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
             v = 0;
         }
 
-        g = ta_gain_q8(v);
+        int32_t target = ta_stage_gain_q8(v);
 
-        /* symmetric follower: the gain approaches its target at the same
-         * rate upwards and downwards, so a slow-down unwinds exactly as
-         * smoothly as a speed-up built up. sym=0 disables it. */
-        if (g_rt.sym > 0) {
-            int32_t sh = g_rt.sym;
+        /* one-pole follower with separate rise / fall softness */
+        int32_t sh = (target > g_cur_gain_q8) ? g_rt.softup : g_rt.softdown;
+        if (sh > 0) {
             if (sh > 8) {
                 sh = 8;
             }
-            g_cur_gain_q8 += (g - g_cur_gain_q8) >> sh;
-            g = g_cur_gain_q8;
+            g_cur_gain_q8 += (target - g_cur_gain_q8) >> sh;
         } else {
-            g_cur_gain_q8 = g;
+            g_cur_gain_q8 = target;
+        }
+
+        /* global multipliers AFTER the filter: they are plain scaling and
+         * must not be smoothed by the follower */
+        g = (int32_t)(((int64_t)g_cur_gain_q8 * g_rt.mouseaccel) / 100);
+        g = (int32_t)(((int64_t)g * g_rt.mousespeed) / 100);
+
+        if (g < 1) {
+            g = 1;
+        }
+        if (g > 98304) {
+            g = 98304; /* 384x */
         }
 
         d->last_gain = g;
@@ -492,18 +497,20 @@ static void ta_print_cfg(void) {
     }
     ta_puts(" ramp=");
     ta_put_int(g_rt.ramp);
+    ta_puts(" softup=");
+    ta_put_int(g_rt.softup);
+    ta_puts(" softdown=");
+    ta_put_int(g_rt.softdown);
     ta_puts(" mousespeed=");
     ta_put_fix2(g_rt.mousespeed);
     ta_puts(" mouseaccel=");
     ta_put_fix2(g_rt.mouseaccel);
+    ta_puts(" maxdelta=");
+    ta_put_int(g_rt.maxdelta);
     ta_puts(" dpi=");
     ta_put_int(g_rt.dpi);
     ta_puts(" scroll=");
     ta_put_fix2(g_rt.scroll);
-    ta_puts(" maxdelta=");
-    ta_put_int(g_rt.maxdelta);
-    ta_puts(" sym=");
-    ta_put_int(g_rt.sym);
     ta_puts("\r\n");
 }
 
@@ -549,7 +556,6 @@ static bool ta_parse_fix2(const char *s, int32_t *out) {
     return true;
 }
 
-/* names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll */
 static bool ta_set(const char *name, int32_t v) {
     if (!strcmp(name, "mousespeed")) {
         g_rt.mousespeed = v;
@@ -559,18 +565,23 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.nstage = v;
     } else if (!strcmp(name, "ramp")) {
         g_rt.ramp = v;
+    } else if (!strcmp(name, "softup")) {
+        g_rt.softup = v;
+    } else if (!strcmp(name, "softdown")) {
+        g_rt.softdown = v;
+    } else if (!strcmp(name, "sym")) {
+        g_rt.softup = v;
+        g_rt.softdown = v;
+    } else if (!strcmp(name, "maxdelta")) {
+        g_rt.maxdelta = v;
     } else if (!strcmp(name, "dpi")) {
         g_rt.dpi = v;
         ta_write_cpi(v);
     } else if (!strcmp(name, "scroll")) {
         g_rt.scroll = v;
-    } else if (!strcmp(name, "maxdelta")) {
-        g_rt.maxdelta = v;
-    } else if (!strcmp(name, "sym")) {
-        g_rt.sym = v;
-    } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
+    } else if (name[0] == 't' && name[1] >= '1' && name[1] <= '3' && name[2] == '\0') {
         g_rt.th[name[1] - '1'] = v;
-    } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '5' && name[2] == '\0') {
+    } else if (name[0] == 'k' && name[1] >= '1' && name[1] <= '3' && name[2] == '\0') {
         g_rt.kg[name[1] - '1'] = v;
     } else {
         return false;
@@ -622,11 +633,11 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_save_now();
                 ta_puts("reset ok\r\n");
             } else if (!strcmp(line, "help")) {
-                ta_puts("get | set <name> <val> | save | reset | help\r\n");
-                ta_puts("names: t1..t5 k1..k5 nstage ramp mousespeed mouseaccel dpi scroll maxdelta\r\n");
+                ta_puts("get | getl | set <name> <val> | save | reset | help\r\n");
+                ta_puts("names: t1..t3 k1..k3 nstage ramp softup softdown\r\n");
+                ta_puts("       mousespeed mouseaccel maxdelta dpi scroll\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
-                ta_puts("speed unit counts/ms; k is absolute gain (200 = 2.00x)\r\n");
-                ta_puts("getl -> live=<v>,<gain>   sym>0 = symmetric ramp up/down\r\n");
+                ta_puts("softup/softdown: 0 = instant, higher = softer (slower)\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -644,7 +655,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 }
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
-                    !strcmp(name, "maxdelta") || !strcmp(name, "sym")) {
+                    !strcmp(name, "maxdelta") || !strcmp(name, "sym") ||
+                    !strcmp(name, "softup") || !strcmp(name, "softdown")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -688,22 +700,19 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         ARG_UNUSED(dev);                                                                           \
         g_defaults.mousespeed = 100;                                                               \
         g_defaults.mouseaccel = 100;                                                               \
-        g_defaults.nstage = 5;                                                                     \
+        g_defaults.nstage = 3;                                                                     \
         g_defaults.th[0] = 50;                                                                     \
-        g_defaults.th[1] = 200;                                                                    \
-        g_defaults.th[2] = 600;                                                                    \
-        g_defaults.th[3] = 1400;                                                                   \
-        g_defaults.th[4] = 3000;                                                                   \
-        g_defaults.kg[0] = 100;                                                                    \
-        g_defaults.kg[1] = 200;                                                                    \
-        g_defaults.kg[2] = 200;                                                                    \
-        g_defaults.kg[3] = 400;                                                                    \
-        g_defaults.kg[4] = 600;                                                                    \
+        g_defaults.th[1] = 400;                                                                    \
+        g_defaults.th[2] = 1200;                                                                   \
+        g_defaults.kg[0] = 200;                                                                    \
+        g_defaults.kg[1] = 250;                                                                    \
+        g_defaults.kg[2] = 400;                                                                    \
         g_defaults.ramp = 1;                                                                       \
+        g_defaults.softup = 2;                                                                     \
+        g_defaults.softdown = 1;                                                                   \
+        g_defaults.maxdelta = 127;                                                                 \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.scroll = 100;                                                                   \
-        g_defaults.maxdelta = 127;                                                                \
-        g_defaults.sym = 2;                                                                      \
         g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
