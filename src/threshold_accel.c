@@ -63,6 +63,7 @@ struct ta_rt {
     int32_t ramp;
     int32_t softup;   /* rising smoothing: 0 = instant */
     int32_t softdown; /* falling smoothing: 0 = instant */
+    int32_t filter;   /* 0 = low-pass, 1 = high-pass (baseline 1.0), 2 = off */
     int32_t maxdelta;
     int32_t dpi;
     int32_t scroll;
@@ -77,6 +78,7 @@ static struct ta_rt g_rt = {
     .ramp = 1,
     .softup = 2,
     .softdown = 1,           /* quicker release: less glide */
+    .filter = 0,
     .maxdelta = 127,
     .dpi = 1200,
     .scroll = 100,
@@ -89,6 +91,8 @@ static int32_t g_applied_cpi = -1;
 static int32_t g_cur_gain_q8 = TA_Q8;
 static int32_t g_live_v;
 static int32_t g_live_g = 100;
+static int32_t g_hp;       /* high-pass state, Q8 gain deviation */
+static int32_t g_hp_prev;  /* previous target, Q8 */
 
 uint8_t ta_btn_map[5] = {1, 2, 3, 4, 5};
 
@@ -381,15 +385,38 @@ static int ta_handle_event(const struct device *dev, struct input_event *event, 
 
         int32_t target = ta_stage_gain_q8(v);
 
-        /* one-pole follower with separate rise / fall softness */
-        int32_t sh = (target > g_cur_gain_q8) ? g_rt.softup : g_rt.softdown;
-        if (sh > 0) {
-            if (sh > 8) {
+        if (g_rt.filter == 0) {
+            /* low-pass: gain follows its target, both directions */
+            int32_t sh = (target > g_cur_gain_q8) ? g_rt.softup : g_rt.softdown;
+            if (sh > 0) {
+                if (sh > 8) {
+                    sh = 8;
+                }
+                g_cur_gain_q8 += (target - g_cur_gain_q8) >> sh;
+            } else {
+                g_cur_gain_q8 = target;
+            }
+            g = g_cur_gain_q8;
+        } else if (g_rt.filter == 1) {
+            /* high-pass around a 1.0x baseline:
+             *   hp += (target - target_prev) - hp/2^sh
+             *   gain = 1.0 + hp
+             * reacts to changes only; a steady speed falls back to 1.0x. */
+            int32_t sh = g_rt.softup;
+            if (sh < 1) {
+                sh = 1;
+            } else if (sh > 8) {
                 sh = 8;
             }
-            g_cur_gain_q8 += (target - g_cur_gain_q8) >> sh;
+            int32_t d = target - g_hp_prev;
+            g_hp_prev = target;
+            g_hp += d - (g_hp >> sh);
+            g = TA_Q8 + g_hp;
+            if (g < 1) {
+                g = 1;
+            }
         } else {
-            g_cur_gain_q8 = target;
+            g = target; /* no filtering */
         }
 
         /* global multipliers AFTER the filter: they are plain scaling and
@@ -501,6 +528,8 @@ static void ta_print_cfg(void) {
     ta_put_int(g_rt.softup);
     ta_puts(" softdown=");
     ta_put_int(g_rt.softdown);
+    ta_puts(" filter=");
+    ta_put_int(g_rt.filter);
     ta_puts(" mousespeed=");
     ta_put_fix2(g_rt.mousespeed);
     ta_puts(" mouseaccel=");
@@ -569,6 +598,8 @@ static bool ta_set(const char *name, int32_t v) {
         g_rt.softup = v;
     } else if (!strcmp(name, "softdown")) {
         g_rt.softdown = v;
+    } else if (!strcmp(name, "filter")) {
+        g_rt.filter = v;
     } else if (!strcmp(name, "sym")) {
         g_rt.softup = v;
         g_rt.softdown = v;
@@ -627,6 +658,8 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 g_rt = g_defaults;
                 g_applied_cpi = -1;
                 g_cur_gain_q8 = TA_Q8;
+                g_hp = 0;
+                g_hp_prev = TA_Q8;
                 ta_write_cpi(g_rt.dpi);
                 g_dirty = false;
                 g_last_save_ms = k_uptime_get();
@@ -638,6 +671,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
                 ta_puts("       mousespeed mouseaccel maxdelta dpi scroll\r\n");
                 ta_puts("decimals allowed, e.g. set t1 0.75\r\n");
                 ta_puts("softup/softdown: 0 = instant, higher = softer (slower)\r\n");
+                ta_puts("filter: 0=low-pass 1=high-pass(baseline 1.0) 2=off\r\n");
             } else if (!strncmp(line, "set ", 4)) {
                 char *name = line + 4;
                 char *sp = strchr(name, ' ');
@@ -656,7 +690,7 @@ static void ta_cmd_thread(void *a, void *b, void *c) {
 
                 if (!strcmp(name, "dpi") || !strcmp(name, "ramp") || !strcmp(name, "nstage") ||
                     !strcmp(name, "maxdelta") || !strcmp(name, "sym") ||
-                    !strcmp(name, "softup") || !strcmp(name, "softdown")) {
+                    !strcmp(name, "softup") || !strcmp(name, "softdown") || !strcmp(name, "filter")) {
                     ta_set(name, v / 100);
                     ta_save_deferred();
                     ta_puts("ok\r\n");
@@ -710,6 +744,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.ramp = 1;                                                                       \
         g_defaults.softup = 2;                                                                     \
         g_defaults.softdown = 1;                                                                   \
+        g_defaults.filter = 0;                                                                   \
         g_defaults.maxdelta = 127;                                                                 \
         g_defaults.dpi = 1200;                                                                     \
         g_defaults.scroll = 100;                                                                   \
