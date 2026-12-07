@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Windows Pointer Ballistics 澶嶇幇 + 杩愯鏃堕厤缃? *
  * 涓ユ牸鎸?SmoothMouseXCurve / SmoothMouseYCurve 鐨?5 涓叧閿偣鍋氬垎娈电嚎鎬ф彃鍊硷紝
  * 涓嶅仛浠讳綍杩炵画鍑芥暟鎷熷悎銆傝秴杩囩 5 鐐圭敤鏈€鍚庝袱鐐圭殑鏂滅巼绾挎€у鎺ㄣ€? *
@@ -475,7 +475,7 @@ SYS_INIT(ta_cmd_start, APPLICATION, 90);
         g_defaults.wth1 = 6;                                                                       \
         g_defaults.wth2 = 10;                                                                      \
         g_defaults.waccel = 100;                                                                   \
-        g_rt = g_defaults;                                                                         \                                                                         \
+        g_rt = g_defaults;                                                                         \
         k_work_schedule(&ta_dpi_work, K_MSEC(3000));                                               \
         return 0;                                                                                  \
     }                                                                                              \
